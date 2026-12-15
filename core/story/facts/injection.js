@@ -1,0 +1,385 @@
+/**
+ * The 剧情事实 section of the injected memory, in layers (v1.40.0):
+ * - the user's notes, always;
+ * - 当前局面: the cards the latest floors name (the scene), pinned cards and the relationship of two people in the
+ *   scene, with every field and their latest change;
+ * - 其他相关: cards named a few floors back or by a recalled old summary, relationships and open threads of someone in
+ *   the scene, in one line of what is the case now;
+ * - the rest is not injected; it comes back when the story names it or reaches back to it.
+ * When the budget runs out, the least relevant cards step down one rung at a time (one line → name only → left out),
+ * the scene last. A card is never cut in the middle.
+ */
+import { cardCausalFloors, cardEffectFloors, cardInvolvesPerson, cardMentions, cardTriggerHits, clip, effectiveFieldConfidence, effectiveFieldSegments, effectiveFieldValue, effectiveReflectionValue, effectiveRelationshipState, effectiveThreadStatus, effectiveTimelineFrom, factFields, factKindLabels, hearsayMarker, injectionBudget, isFieldEvidenceStale, isOpenThread, isUserPersonaCard, latestFloor, normalizeName, resolvePlaceHierarchy, segmentsMatchFieldText, storyOrder } from './model.js';
+import { formatSceneFrameLine } from './scene-frame.js';
+
+// The section goes near the latest message as a block of its own (it changes from round to round, and whatever follows
+// a changed block in a prompt cannot be cached), so it says what it is.
+export const factsInjectionOpening = '【剧情剪辑台：当前局面】';
+export const wrapFactsInjection = (text, { asOfFloor = -1, hasBuffer = false, crossStage = false, carriedFrom = '' } = {}) => {
+    if (!text) return '';
+    const cutoff = Number.isInteger(asOfFloor) && asOfFloor >= 0
+        ? `（卡片截至第 ${asOfFloor} 楼；第 ${asOfFloor + 1} 楼起的新变化以${hasBuffer ? '下方隐藏楼层动态及' : ''}后面的摘要与对话为准）`
+        : '';
+    const fromLabel = String(carriedFrom || '').trim();
+    const crossStageNote = crossStage
+        ? `（含承接自${fromLabel ? `前序角色卡「${fromLabel}」` : '前序阶段'}的历史记忆；若发生时间跳跃或设定变更，当前时间、地点、外貌与即时状态以本卡设定、开场白与最新正文为准）`
+        : '';
+    return `${factsInjectionOpening}\n以下是记录的现状${cutoff}${crossStageNote}，只作参考，不要复述给用户。\n\n${text}\n【剧情剪辑台：当前局面结束】`;
+};
+
+// Compact one-line state digest from a 剧情摘要 not yet consolidated into cards (0 extra requests).
+export function summarizePendingSummary(raw, { maxChars = 150 } = {}) {
+    const cleaned = String(raw || '').replace(/<summary\b[^>]*>[\s\S]*?<\/summary>/gi, '').replace(/<[^>]+>/g, '').replace(/\r\n/g, '\n').trim();
+    if (!cleaned) return '';
+    const lines = cleaned.split('\n').map(line => line.trim()).filter(Boolean);
+    const meta = [];
+    const pieces = [];
+    let section = 'events';
+    for (const line of lines) {
+        if (/^[📋\s]*(?:剧情摘要|正文摘要|摘要)$/.test(line)) continue;
+        if (/^【.*『[^』]*』.*】$/.test(line)) {
+            const bits = line.replace(/^【[^『]*『[^』]*』/, '').replace(/[☆】]+$/g, '').split('★').map(bit => bit.trim())
+                .filter(bit => bit && !/^(?:时间(?:\/时间跨度)?[：:]\s*未知|未知)$/.test(bit));
+            meta.push(...bits);
+            continue;
+        }
+        const sec = line.match(/^➤.*?【([^】]+)】/);
+        if (sec) {
+            const name = sec[1];
+            section = /收音|对话|台词|语录|原话/.test(name) ? 'skip' : 'keep';
+            continue;
+        }
+        if (section === 'skip' || /^>/.test(line)) continue;
+        const body = line.replace(/^(?:[-*•]|\d+[.、])\s*/, '').trim();
+        if (!body || /^(?:\[(?:未回收伏笔|✅\s*本回合回收)\][：:]\s*无|无)$/.test(body)) continue;
+        pieces.push(body);
+    }
+    const joined = [...(meta.length ? [`[${meta.join(' · ')}]`] : []), ...pieces].join('；');
+    return clip(joined, maxChars);
+}
+
+// The last couple of transitions of a card, as one clause: 曾经：持有者 林晚（到第 24 楼）、沈砚（到第 51 楼）.
+// Transitions whose sole backing evidence became stale (edited/deleted/swiped away and not user-locked) are omitted;
+// valid claim/guess historical values preserve their 【自述】/【推测】 markers instead of upgrading into facts.
+export function describeTimeline(card, { max = 2 } = {}) {
+    const recoveredRel = card?.kind === 'relationship' && isFieldEvidenceStale(card, '当前关系')
+        ? effectiveRelationshipState(card)
+        : null;
+    const items = storyOrder(card.timeline)
+        .filter(item => {
+            if (item.field === '已结束' || item.field === '恢复') return false;
+            // When neutral invalidation reliably replayed `当前关系` back to its prior state,
+            // omit the invalidated transition so history doesn't imply the recovered state ended at that floor.
+            if (recoveredRel?.recovered && item.field === '当前关系' && item.toEvidence?.stale === true && !item.toUserLocked) {
+                return false;
+            }
+            return true;
+        })
+        .map(item => ({ item, effFrom: effectiveTimelineFrom(item) }))
+        .filter(({ effFrom }) => Boolean(effFrom))
+        .slice(-max);
+    if (!items.length) return '';
+    const byField = new Map();
+    for (const entry of items) byField.set(entry.item.field, [...(byField.get(entry.item.field) || []), entry]);
+    const when = item => item.floor == null ? '' : item.past ? `（第 ${item.floor} 楼时）` : `（到第 ${item.floor} 楼）`;
+    const formatPast = ({ item, effFrom }) => {
+        const val = clip(effFrom, 24);
+        const level = item.fromUserLocked ? '' : (item.fromConfidence || '');
+        const prefix = level && !hearsayMarker.test(val) ? confidencePrefix(level) : '';
+        return `${prefix}${val}${when(item)}`;
+    };
+    return '曾经：' + [...byField.entries()].map(([field, list]) => `${field} ${list.map(formatPast).join('、')}`).join('；');
+}
+
+const confidencePrefix = level => level === 'guess' ? '【推测】' : level === 'claim' ? '【自述】' : '';
+const formatFieldValue = (card, key) => {
+    if (card?.kind === 'thread' && key === '状态') {
+        const st = effectiveThreadStatus(card);
+        if (!st) return '';
+        if (isFieldEvidenceStale(card, '状态')) return st;
+        const level = effectiveFieldConfidence(card, '状态');
+        const prefix = level && !hearsayMarker.test(st) ? confidencePrefix(level) : '';
+        return `${prefix}${st}`;
+    }
+    if (card?.kind === 'relationship' && key === '当前关系' && isFieldEvidenceStale(card, '当前关系')) {
+        const rel = effectiveRelationshipState(card);
+        if (rel.recovered && rel.value) {
+            const level = rel.prior?.confidence || '';
+            const prefix = level && !hearsayMarker.test(rel.value) ? confidencePrefix(level) : '';
+            return `${prefix}${rel.value}`;
+        }
+        if (rel.pendingCheck) {
+            const floor = card.fieldEvidence?.['当前关系']?.floor;
+            return Number.isInteger(floor) ? `待核查（第 ${floor} 楼已改写）` : '待核查';
+        }
+        return '';
+    }
+    const userLocked = Array.isArray(card?.userFields) && card.userFields.includes(key);
+    const val = effectiveFieldValue(card, key);
+    if (!val) return '';
+    if (userLocked) return val;
+    const ev = card?.fieldEvidence?.[key];
+    if (ev && Array.isArray(ev.segments) && ev.segments.length && segmentsMatchFieldText(card.fields?.[key], ev.segments)) {
+        const segs = effectiveFieldSegments(card, key);
+        if (!segs.length) return '';
+        const hasPerSegMarker = segs.some(seg => seg.confidence && seg.confidence !== 'fact' && !hearsayMarker.test(seg.text));
+        if (!hasPerSegMarker) return val;
+        return segs.map(seg => {
+            const prefix = seg.confidence && !hearsayMarker.test(seg.text) ? confidencePrefix(seg.confidence) : '';
+            return `${prefix}${seg.text}`;
+        }).join('；');
+    }
+    const level = effectiveFieldConfidence(card, key);
+    const prefix = level && !hearsayMarker.test(val) ? confidencePrefix(level) : '';
+    return `${prefix}${val}`;
+};
+const cardHead = card => {
+    const guessTag = card.confidence === 'guess' && !factFields[card.kind].some(k => hearsayMarker.test(effectiveFieldValue(card, k))) ? '（推测）' : '';
+    return `${factKindLabels[card.kind]} ${card.name}${card.aliases.length ? `（${card.aliases.join('、')}）` : ''}${card.status === 'retired' ? '（已结束）' : ''}${guessTag}`;
+};
+// Every field, and the last `timeline` changes.
+export function renderFactCardLine(card, { timeline = 2 } = {}) {
+    const fieldsBody = factFields[card.kind]
+        .map(key => [key, formatFieldValue(card, key)])
+        .filter(([, val]) => val)
+        .map(([key, val]) => `${key} ${val}`).join('；');
+    const body = [fieldsBody, describeTimeline(card, { max: timeline })].filter(Boolean).join('；');
+    return `${cardHead(card)}${body ? '：' + body : ''}`;
+}
+// One line of what is the case now; a card with none of those fields gives its first field instead.
+// Open threads include concise action (`内容`) and deadline (`期限`) so an in-scene participant always knows what is due;
+// closed threads show status/outcome without acting as an open to-do reminder.
+const shortFields = { person: ['处境', '心境', '目标', '认知'], relationship: ['当前关系', '态度'], place: ['所属', '常在此处'], item: ['持有者'], thread: ['状态', '结果', '起因', '参与者'], rule: ['说明'], note: ['内容'] };
+const openThreadShortFields = ['状态', '内容', '期限', '参与者', '起因'];
+export function renderFactCardShort(card) {
+    const preferred = card.kind === 'thread' && isOpenThread(card) ? openThreadShortFields : (shortFields[card.kind] || []);
+    let pairs = preferred.map(key => [key, formatFieldValue(card, key)]).filter(([, val]) => val);
+    if (!pairs.length) {
+        const first = factFields[card.kind].map(key => [key, formatFieldValue(card, key)]).find(([, val]) => val);
+        pairs = first ? [first] : [];
+    }
+    const body = pairs.map(([key, rendered]) => {
+        const val = card.kind === 'thread' && key === '内容' ? clip(rendered, 64) : rendered;
+        return `${key} ${val}`;
+    }).join('；');
+    return `${cardHead(card)}${body ? '：' + body : ''}`;
+}
+function renderOpenThreadBrief(card) {
+    const rawAction = formatFieldValue(card, '内容');
+    const action = rawAction ? clip(rawAction, 48) : '';
+    const deadline = formatFieldValue(card, '期限');
+    const parts = [action ? `内容 ${action}` : '', deadline ? `期限 ${deadline}` : ''].filter(Boolean);
+    if (!parts.length) return renderFactCardShort(card);
+    return `${cardHead(card)}：${parts.join('；')}`;
+}
+
+// 伏笔与约定 come from the 线索 cards still open, so a closed one leaves the reminder by itself; the text the model
+// wrote into reflection.threads is used only by chats that have no 线索 cards (from before v1.36.0).
+export function renderOpenThreads(cards = []) {
+    return cards.filter(isOpenThread).map(card => {
+        const statusText = effectiveThreadStatus(card) || '未了';
+        const contentText = effectiveFieldValue(card, '内容');
+        const causeText = effectiveFieldValue(card, '起因');
+        const participantsText = effectiveFieldValue(card, '参与者');
+        const deadlineText = effectiveFieldValue(card, '期限');
+        return `${card.name}（${[
+            statusText,
+            contentText ? clip(contentText, 36) : '',
+            causeText ? `起因 ${clip(causeText, 24)}` : '',
+            participantsText || '',
+            deadlineText ? `期限 ${deadlineText}` : '',
+        ].filter(Boolean).join('；')}）`;
+    }).join('、');
+}
+export function renderReflection(reflection, cards = []) {
+    const threads = cards.some(card => card.kind === 'thread') ? renderOpenThreads(cards) : effectiveReflectionValue(reflection, 'threads');
+    const lines = [
+        ['mainline', '主线', effectiveReflectionValue(reflection, 'mainline')],
+        ['threads', '伏笔与约定', threads],
+        ['arcs', '人物弧线', effectiveReflectionValue(reflection, 'arcs')],
+        ['tensions', '信息差', effectiveReflectionValue(reflection, 'tensions')],
+    ].filter(([, , value]) => value).map(([, label, value]) => `${label}：${value}`);
+    return lines.length ? '## 主线与伏笔\n' + lines.join('\n') : '';
+}
+
+const marksLine = '（【】里是传闻、推测或只有部分人物知道的事，不是所有人物都知道的事实。）';
+const epistemicLine = '（人物的「认知」与「信息差」标明知情边界：召回前情与他人的秘密不等同于在场角色已知，严禁让角色提前知晓或说出其未亲历、未被告知的事实。）';
+const secretKnowledgeRe = /秘密|隐瞒|不知|未告知|独自|只有|偷听|瞒着/;
+const emptyPlan = budget => ({ budget, used: 0, full: [], short: [], named: [], dropped: [], buffered: 0, over: false });
+
+// `recent`: { scene, recent, recalled, unconsolidated, userName } (the latest floors, a few floors back, recalled old
+// summaries, new summaries not yet consolidated, and the active user persona name), or one string that counts as the scene.
+export function renderFactsSection(facts, recent, { budgetChars = injectionBudget(facts?.settings || {}, 0).chars, injectReflection = facts?.settings?.injectReflection !== false } = {}) {
+    if (!facts?.settings?.enabled) return { text: '', cards: [], omitted: 0, plan: emptyPlan(budgetChars) };
+    const parts = recent && typeof recent === 'object' ? recent : { scene: String(recent || '') };
+    const scene = String(parts.scene || ''), wide = [parts.scene, parts.recent, parts.recalled].filter(Boolean).join('\n');
+    const userName = String(parts.userName || '').trim();
+    const sceneFrame = parts.sceneFrame && typeof parts.sceneFrame === 'object' ? parts.sceneFrame : null;
+    const sceneFrameLine = formatSceneFrameLine(sceneFrame);
+    const presentSet = new Set((sceneFrame?.presentNames || []).map(normalizeName).filter(Boolean));
+    const departedSet = new Set((sceneFrame?.departedNames || []).map(normalizeName).filter(Boolean));
+    const matchesKeySet = (card, set) => set.size > 0 && (set.has(normalizeName(card.name)) || card.aliases.some(alias => set.has(normalizeName(alias))));
+    // Floors recall brought back: the 线索 told there (or causally linked to there) come along, closed ones too.
+    const recalledFloors = new Set(parts.recalledFloors || []);
+    const cards = facts.cards || [];
+    const entries = new Map();
+    const add = (card, tier, want, priority) => {
+        const previous = entries.get(card.id);
+        if (previous && previous.priority >= priority) return;
+        entries.set(card.id, { card, tier, want, level: want, priority });
+    };
+    const isUserInScene = card => card.status === 'active' && isUserPersonaCard(card, userName) && !!(scene.trim() || userName || presentSet.size);
+    const isDeparted = card => card.kind === 'person' && matchesKeySet(card, departedSet);
+    const isFramePresent = card => card.status === 'active' && !isDeparted(card)
+        && ((card.kind === 'person' && matchesKeySet(card, presentSet)) || (card.kind === 'place' && sceneFrame?.placeCardId === card.id));
+    // After an explicit scene transition, characters who appeared only in the previous location stay background-related
+    // rather than active witnesses in the new scene.
+    const isLeftBehind = card => Boolean(sceneFrame?.sceneChanged && card.kind === 'person' && !isUserInScene(card) && !isFramePresent(card));
+    const scenePeople = cards.filter(card => card.kind === 'person' && !isDeparted(card) && !isLeftBehind(card)
+        && (cardMentions(card, scene) > 0 || isUserInScene(card) || isFramePresent(card)));
+    const involves = cardInvolvesPerson;
+    for (const card of cards) {
+        if (card.kind === 'note') { if (card.status === 'active' && card.fields.内容) add(card, 'note', 'full', 1e7); continue; }
+        const active = card.status === 'active';
+        const inScene = cardMentions(card, scene), around = cardMentions(card, wide);
+        const trigScene = active ? cardTriggerHits(card, scene) : 0, trigWide = active ? cardTriggerHits(card, wide) : 0;
+        if (active && card.pinned) add(card, 'scene', 'full', 1e6 + inScene);
+        if (inScene && !isDeparted(card) && !isLeftBehind(card)) add(card, 'scene', 'full', (active ? 1e5 : 5e4) + inScene * 10 + around);
+        else if (inScene && (isDeparted(card) || isLeftBehind(card))) add(card, 'related', 'short', 4.8e4 + inScene * 5 + around);
+        else if (isUserInScene(card)) add(card, 'scene', 'full', 9.5e4 + around);
+        else if (isFramePresent(card)) add(card, 'scene', 'full', 9.2e4 + around);
+        if (active && card.kind === 'relationship') {
+            const parties = scenePeople.filter(person => involves(person, card)).length;
+            if (parties >= 2) add(card, 'scene', 'full', 9e4 + parties);
+            else if (parties === 1) add(card, 'related', 'short', 3e4);
+        }
+        if (!inScene && trigScene) add(card, 'related', 'short', 4.5e4 + trigScene * 5);
+        if (isOpenThread(card) && scenePeople.some(person => involves(person, card))) add(card, 'related', 'short', 2e4 + around);
+        if (card.kind === 'thread' && [...(card.floors || []), ...cardCausalFloors(card), ...cardEffectFloors(card)].some(floor => recalledFloors.has(floor))) add(card, 'related', 'short', 1.2e4 + around);
+        if (around) add(card, 'related', 'short', (active ? 1e4 : 5e3) + around);
+        else if (trigWide) add(card, 'related', 'short', 8e3 + trigWide);
+    }
+    // Hierarchical places: when a sub-location is active in the scene, pull its ancestor place cards into related
+    // so the model always sees the full macro geographic context (大地点 → 中地点 → 小地点 → …).
+    for (const entry of [...entries.values()]) {
+        if (entry.card.kind !== 'place' || entry.tier !== 'scene') continue;
+        const { ancestorCards } = resolvePlaceHierarchy(entry.card, cards);
+        ancestorCards.forEach((anc, idx) => {
+            if (anc.status === 'active') add(anc, 'related', 'short', 3.4e4 - idx * 1000);
+        });
+    }
+    const ordered = [...entries.values()].sort((a, b) => b.priority - a.priority);
+    const shownThreads = new Set(ordered.filter(entry => entry.card.kind === 'thread').map(entry => entry.card.id));
+    // Open threads of people who are not here: names in the reminder, the most recent first.
+    let otherThreads = cards.filter(card => isOpenThread(card) && !shownThreads.has(card.id))
+        .map((card, index) => ({ card, index })).sort((a, b) => latestFloor(b.card) - latestFloor(a.card) || a.index - b.index).map(({ card }) => card.name);
+    const legacyThreads = cards.some(card => card.kind === 'thread') ? '' : effectiveReflectionValue(facts, 'threads');
+    const lines = new Map();
+    const lineOf = entry => {
+        const key = `${entry.card.id}|${entry.level}`;
+        if (!lines.has(key)) {
+            lines.set(key, entry.level === 'full'
+                ? renderFactCardLine(entry.card, { timeline: 1 })
+                : entry.level === 'brief'
+                    ? renderOpenThreadBrief(entry.card)
+                    : renderFactCardShort(entry.card));
+        }
+        return lines.get(key);
+    };
+    // Working buffer: summaries newer than lastIntegratedFloor not yet consolidated into cards, newest prioritized.
+    const rawBuffer = (Array.isArray(parts.unconsolidated) ? parts.unconsolidated : []).map(item => {
+        const from = Number.isInteger(item?.floorStart) ? item.floorStart : item?.floorEnd;
+        const to = Number.isInteger(item?.floorEnd) ? item.floorEnd : from;
+        const digest = summarizePendingSummary(item?.text);
+        if (!digest || !Number.isInteger(to)) return null;
+        const range = from === to ? `${to}` : `${from}–${to}`;
+        return { from, to, line: `- 第 ${range} 楼：${digest}` };
+    }).filter(Boolean);
+    const bufferCap = Math.min(1200, Math.max(240, Math.floor(budgetChars * 0.28)));
+    let bufferUsed = 0;
+    let buffered = [];
+    for (const item of [...rawBuffer].reverse()) {
+        if (buffered.length && bufferUsed + item.line.length + 1 > bufferCap) break;
+        bufferUsed += item.line.length + 1;
+        buffered.unshift(item);
+    }
+    const hasRecalledContext = Boolean(String(parts.recalled || '').trim());
+    const hasHiddenCharacterSecret = cards.some(card => card && card.status === 'active' && card.kind === 'person'
+        && secretKnowledgeRe.test(effectiveFieldValue(card, '认知')));
+    const effMainline = effectiveReflectionValue(facts, 'mainline');
+    const effArcs = effectiveReflectionValue(facts, 'arcs');
+    const effTensions = effectiveReflectionValue(facts, 'tensions');
+    const reflectionState = {
+        mainline: Boolean(injectReflection && effMainline),
+        arcs: Boolean(injectReflection && effArcs),
+        tensions: Boolean(injectReflection && effTensions),
+    };
+    const compose = () => {
+        const shown = level => tier => ordered.filter(entry => entry.tier === tier && (level ? entry.level === level : ['full', 'short', 'brief'].includes(entry.level))).map(lineOf);
+        const notes = shown()('note'), now = shown()('scene'), related = shown()('related');
+        const named = ordered.filter(entry => entry.level === 'name').map(entry => entry.card.name);
+        const cardLines = [...notes, ...now, ...related];
+        const bufferHead = buffered.length
+            ? `### 近期隐藏楼层动态（第 ${buffered[0].from === buffered.at(-1).to ? buffered[0].from : `${buffered[0].from}–${buffered.at(-1).to}`} 楼，待归档）`
+            : '';
+        const body = [
+            ...notes,
+            ...((now.length || sceneFrameLine) ? ['### 当前局面', ...(sceneFrameLine ? [sceneFrameLine] : []), ...now] : []),
+            ...(related.length ? ['### 其他相关', ...related] : []),
+            ...(named.length ? [`另有：${named.join('、')}（这一轮没写详情，提到时会写出）`] : []),
+            ...(buffered.length ? [bufferHead, ...buffered.map(item => item.line)] : []),
+        ];
+        const hasVisibleCognitive = ordered.some(entry => ['full', 'short', 'brief'].includes(entry.level) && entry.card.kind === 'person' && Boolean(effectiveFieldValue(entry.card, '认知')));
+        const hasSecretTag = cardLines.some(line => /【(?:只有[^】\n]{1,12}知道|秘密)】/.test(line));
+        const hasEpistemic = hasVisibleCognitive || reflectionState.tensions || hasSecretTag || (hasRecalledContext && hasHiddenCharacterSecret);
+        const guardLines = [
+            ...(cardLines.some(line => /【[^】\n]{1,14}】/.test(line)) ? [marksLine] : []),
+            ...(hasEpistemic ? [epistemicLine] : []),
+        ];
+        const factsText = body.length ? ['## 剧情事实', ...guardLines, ...body].join('\n') : '';
+        const threads = otherThreads.length ? otherThreads.join('、') : legacyThreads;
+        const reflectionLines = injectReflection ? [
+            ['主线', reflectionState.mainline ? effMainline : ''],
+            ['伏笔与约定', threads],
+            ['人物弧线', reflectionState.arcs ? effArcs : ''],
+            ['信息差', reflectionState.tensions ? effTensions : ''],
+        ].filter(([, value]) => value).map(([label, value]) => `${label}：${value}`) : [];
+        const reflectionText = reflectionLines.length ? '## 主线与伏笔\n' + reflectionLines.join('\n') : '';
+        return [factsText, reflectionText].filter(Boolean).join('\n\n');
+    };
+    // Steps down, least relevant first: other cards to a name, the open-thread names past the five most recent, older
+    // buffered lines past the latest two, the scene to one line, the remaining thread names, other names out, remaining
+    // buffer lines, macro reflection arcs/mainline, the scene to a name, pinned cards to one line, then out (keeping
+    // epistemic tensions until last; user's notes never step down).
+    const lowFirst = [...ordered].reverse().filter(entry => entry.tier !== 'note');
+    const isRelatedOpenThread = entry => entry.tier === 'related' && isOpenThread(entry.card);
+    const dropThread = () => { otherThreads = otherThreads.slice(0, -1); };
+    const dropOldestBuffer = () => { buffered = buffered.slice(1); };
+    const steps = [
+        ...lowFirst.filter(entry => entry.tier === 'related' && !isRelatedOpenThread(entry)).map(entry => () => { entry.level = 'name'; }),
+        ...lowFirst.filter(isRelatedOpenThread).map(entry => () => { entry.level = 'brief'; }),
+        ...otherThreads.slice(5).map(() => dropThread),
+        ...buffered.slice(0, -2).map(() => dropOldestBuffer),
+        ...lowFirst.filter(entry => entry.tier === 'scene' && !entry.card.pinned).map(entry => () => { entry.level = 'short'; }),
+        ...otherThreads.slice(0, 5).map(() => dropThread),
+        ...lowFirst.filter(isRelatedOpenThread).map(entry => () => { entry.level = 'name'; }),
+        ...lowFirst.filter(entry => entry.tier === 'related').map(entry => () => { entry.level = 'drop'; }),
+        ...buffered.slice(-2).map(() => dropOldestBuffer),
+        ...(reflectionState.arcs ? [() => { reflectionState.arcs = false; }] : []),
+        ...(reflectionState.mainline ? [() => { reflectionState.mainline = false; }] : []),
+        ...lowFirst.filter(entry => entry.tier === 'scene' && !entry.card.pinned).map(entry => () => { entry.level = 'name'; }),
+        ...lowFirst.filter(entry => entry.card.pinned).map(entry => () => { entry.level = 'short'; }),
+        ...lowFirst.filter(entry => entry.tier === 'scene').map(entry => () => { entry.level = 'drop'; }),
+        ...(reflectionState.tensions ? [() => { reflectionState.tensions = false; }] : []),
+    ];
+    let text = compose();
+    for (const step of steps) {
+        if (text.length <= budgetChars) break;
+        step();
+        text = compose();
+    }
+    const names = level => ordered.filter(entry => entry.level === level).map(entry => entry.card.name);
+    const injectedCards = ordered.filter(entry => ['full', 'short', 'brief'].includes(entry.level)).map(entry => entry.card);
+    const plan = { budget: budgetChars, used: text.length, full: names('full'), short: [...names('short'), ...names('brief')], named: names('name'), dropped: names('drop'), injectedIds: injectedCards.map(c => c.id), buffered: buffered.length, ...(sceneFrameLine ? { sceneFrame: sceneFrameLine.replace(/^当前场景帧：/, '') } : {}), over: text.length > budgetChars };
+    return { text, cards: injectedCards, omitted: plan.named.length + plan.dropped.length, plan };
+}

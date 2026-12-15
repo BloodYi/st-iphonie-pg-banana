@@ -1,0 +1,707 @@
+// Tavern-side host for the Journal (手账) RPG HUD app.
+// Reads MVU variables + prose status blocks + optional Story facts + VN sprites + Wardrobe wears,
+// manages per-chat independent manual/extracted entries, jumps to tavern floors, and injects queued actions once.
+
+import {
+  anchorMatchesChat,
+  captureChatOwnership,
+  computeChatAnchor,
+  computeLooseChatAnchor,
+  floorIdentityAnchor,
+  normalizeChatId,
+  resolveChatId,
+  resolveChatScope,
+  sameNormalizedChatId,
+  verifySameChatOwnership,
+} from './core/story/core/chat-ready.js';
+import { extractMvuFromChat, parseMvuState } from './core/journal/mvu-parser.js';
+import {
+  JOURNAL_ACTION_MAX,
+  emptyManualStore,
+  normalizeManualStore,
+  buildJournalView,
+  isPlaceholderJournalName,
+  journalActionPrompt,
+  journalChatContext,
+  buildJournalExtractPrompt,
+  parseJournalExtractReply,
+} from './core/journal/model.js';
+
+const META_KEY = 'stIphonieJournal';
+const CHAT_SYNC_KEY = 'st-iphonie-journal-chat-sync';
+const clip = (s, max = 100) => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+const normItemKey = s => String(s || '').trim().toLowerCase().replace(/[\s「」『』“”"'·・,，。.、()（）【】[\]]+/g, '');
+const normRoleKey = s => String(s || '').trim().toLowerCase().replace(/[\s「」『』“”"'·・•‧,，。.、()（）【】[\]]+/g, '');
+const LATIN_ONLY_RE = /^[A-Za-z0-9_.\-\s]+$/;
+const ROLE_SEP_RE = /[\s·・•‧\-—_,，/]+/;
+const GENERIC_ROLE_TOKEN_RE = /^(?:老师|同学|学长|学姐|学弟|学妹|教授|校长|医生|护士|管家|女仆|侍女|执事|骑士|王子|公主|国王|皇后|陛下|殿下|大人|总裁|老板|经理|秘书|助理|警官|侦探|律师|记者|店主|掌柜|小二|师傅|师父|师兄|师姐|师弟|师妹|前辈|后辈|哥哥|姐姐|弟弟|妹妹|父亲|母亲|爸爸|妈妈|叔叔|阿姨|爷爷|奶奶|先生|小姐|夫人|女士|男士|少年|少女|青年|大叔|路人|村民|士兵|侍卫|黑衣人|陌生人|神秘人|系统|助手|ai|mr|mrs|ms|dr|sir|miss|lady|lord|prof|captain|master)$/i;
+const escapeRe = s => String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function stripNoiseForRoleScan(raw) {
+  return String(raw || '')
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, ' ')
+    .replace(/<(thinking|think|reasoning|thought|analysis|script|style|status|statusblock|statusbar)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, ' ')
+    .replace(/<[^>]+>/g, ' ');
+}
+
+function tokenMentioned(corpus, token, allowShortLatin = false) {
+  const t = String(token || '').trim();
+  if (!t || isPlaceholderJournalName(t)) return false;
+  if (LATIN_ONLY_RE.test(t)) {
+    if (!allowShortLatin && t.length < 3) return false;
+    return new RegExp(`(?:^|[^A-Za-z0-9_])${escapeRe(t)}(?![A-Za-z0-9_])`, 'i').test(corpus);
+  }
+  return t.length >= 2 && corpus.includes(t);
+}
+
+export function createJournalHost({
+  context,
+  settings,
+  backend,
+  storyHost = () => null,
+  vnHost = () => null,
+  notice = () => {},
+} = {}) {
+  const pendingByChat = new Map();
+  const memoryManualByChat = new Map();
+  let extracting = false;
+  let disposed = false;
+  let chatSyncPref = (() => {
+    try { return globalThis.localStorage?.getItem?.(CHAT_SYNC_KEY) === '1'; }
+    catch { return false; }
+  })();
+
+  const ctxOf = () => { try { return context?.() || null; } catch { return null; } };
+  const userName = () => {
+    const c = ctxOf();
+    return String(c?.name1 || backend?.userName?.() || '我').trim() || '我';
+  };
+  const cardName = () => {
+    const c = ctxOf();
+    if (!c) return '';
+    if (c.groupId) return String(c.groups?.find?.(g => g.id === c.groupId)?.name || '').trim();
+    return String(c.name2 || c.characters?.[c.characterId]?.name || '').trim();
+  };
+  const chatKey = (c = ctxOf()) => {
+    if (!c) return 'default';
+    const liveId = normalizeChatId(resolveChatId(c));
+    const scope = resolveChatScope(c) || 'default';
+    // Keep the per-chat bucket key invariant across OCC `integrity` rotations (e.g. Luker) when `chatId` is known;
+    // true cross-chat isolation is always enforced via `verifySameChatOwnership`.
+    if (liveId) return `${scope}|${liveId}`;
+    const integrity = String(c.chatMetadata?.integrity || '').trim();
+    const anchor = computeChatAnchor(c.chat);
+    const suffix = integrity || anchor;
+    return suffix ? `${scope}#${suffix}` : scope;
+  };
+
+  function adoptSameSaveKeyTransition(prevOwnership, prevKey, nextCtx = ctxOf()) {
+    const nextKey = chatKey(nextCtx);
+    if (!prevKey || nextKey === prevKey) return nextKey;
+    const verdict = verifySameChatOwnership(prevOwnership, nextCtx);
+    if (!verdict.same) return nextKey;
+    if (pendingByChat.has(prevKey) && !pendingByChat.has(nextKey)) {
+      pendingByChat.set(nextKey, pendingByChat.get(prevKey));
+      pendingByChat.delete(prevKey);
+    }
+    if (memoryManualByChat.has(prevKey) && !memoryManualByChat.has(nextKey)) {
+      memoryManualByChat.set(nextKey, memoryManualByChat.get(prevKey));
+      memoryManualByChat.delete(prevKey);
+    }
+    return nextKey;
+  }
+
+  const emit = (detail = {}) => {
+    if (disposed) return;
+    try { backend?.emit?.('journal', detail); } catch { /* ignore */ }
+  };
+
+  const floorAnchor = (chat, floor) => {
+    if (!Array.isArray(chat) || !Number.isInteger(floor) || floor < 0 || floor >= chat.length) return '';
+    const m = chat[floor];
+    return m && typeof m === 'object' ? computeChatAnchor([null, m]) : '';
+  };
+
+  function readManualStore() {
+    const c = ctxOf(), key = chatKey(c);
+    const meta = c?.chatMetadata?.[META_KEY];
+    const rawMeta = meta && typeof meta === 'object' ? meta : null;
+    const store = rawMeta
+      ? normalizeManualStore(rawMeta)
+      : normalizeManualStore(memoryManualByChat.get(key));
+    const chatLen = Array.isArray(c?.chat) ? c.chat.length : 0;
+    // Pause sanitization while SillyTavern is mid-reload with an empty chat array so real data is never wiped.
+    if (!c || (rawMeta && chatLen === 0)) {
+      return store;
+    }
+    const currentScope = resolveChatScope(c);
+    const currentChatId = normalizeChatId(resolveChatId(c));
+    const currentIntegrity = String(c?.chatMetadata?.integrity || '').trim();
+    const currentAnchor = computeChatAnchor(c?.chat);
+    const currentLooseAnchor = computeLooseChatAnchor(c?.chat);
+    const currentFloor1Id = floorIdentityAnchor(c?.chat, 1);
+    const mainChat = normalizeChatId(c?.chatMetadata?.main_chat);
+    const ownerChatId = normalizeChatId(rawMeta?.ownerChatId);
+    const ownerIntegrity = String(rawMeta?.ownerIntegrity || '').trim();
+
+    const sameOwnChatId = Boolean(ownerChatId && currentChatId && sameNormalizedChatId(ownerChatId, currentChatId));
+    const explicitOwnerMatchesThisSave = Boolean(
+      (ownerIntegrity && currentIntegrity && ownerIntegrity === currentIntegrity)
+      || sameOwnChatId
+    );
+    const anchorConfirmed = !rawMeta?.ownerAnchor || !currentAnchor || anchorMatchesChat(rawMeta.ownerAnchor, c?.chat, {
+      savedLooseAnchor: rawMeta.ownerLooseAnchor,
+      savedFloorIdAnchor: rawMeta.ownerFloorIdAnchor,
+    });
+    const hasPositiveAnchorMatch = Boolean(rawMeta?.ownerAnchor && currentAnchor && anchorConfirmed);
+    const rawScopeMismatch = Boolean(rawMeta?.ownerScope && currentScope && rawMeta.ownerScope !== currentScope);
+    // Luker rotates `chat_metadata.integrity` on every save of the same chat: do not misclassify as branch/foreign.
+    const integrityRotatedSameChat = Boolean(
+      ownerIntegrity && currentIntegrity && ownerIntegrity !== currentIntegrity
+      && sameOwnChatId && !rawScopeMismatch && anchorConfirmed
+    );
+    const explicitOwnerDiffers = Boolean(
+      (ownerChatId && currentChatId && !sameNormalizedChatId(ownerChatId, currentChatId))
+      || (ownerIntegrity && currentIntegrity && ownerIntegrity !== currentIntegrity && !integrityRotatedSameChat)
+    );
+    const uncleanedBranchFromParent = Boolean(
+      mainChat
+      && (!currentChatId || !sameNormalizedChatId(mainChat, currentChatId))
+      && !explicitOwnerMatchesThisSave
+      && normalizeChatId(rawMeta?.branchCleanedFor) !== (currentChatId || mainChat)
+    );
+    const isBranchOwnerShift = Boolean(rawMeta && !rawMeta.carriedOver && (explicitOwnerDiffers || uncleanedBranchFromParent));
+    const sameConfirmedChat = !isBranchOwnerShift && explicitOwnerMatchesThisSave;
+
+    // Card avatar/display-name updates (`character:夏尔` -> `character:ciel.png`) on the same confirmed chat or matching conversation anchor are never foreign leaks.
+    const scopeMismatch = rawScopeMismatch && !sameConfirmedChat && !hasPositiveAnchorMatch;
+
+    const futureFloor = chatLen > 0 && Number.isInteger(store.extractedFloor) && store.extractedFloor >= chatLen;
+    const extractedAnchorNow = floorAnchor(c?.chat, store.extractedFloor);
+    const anchorMismatch = Boolean(rawMeta?.ownerAnchor && currentAnchor && !anchorConfirmed && !rawMeta.carriedOver && !sameConfirmedChat);
+    const extractedAnchorMismatch = Boolean(rawMeta?.extractedFloorAnchor && extractedAnchorNow && rawMeta.extractedFloorAnchor !== extractedAnchorNow && !rawMeta.carriedOver && !sameConfirmedChat);
+    const branchNeedsReset = isBranchOwnerShift && store.extractedFloor >= 0 && (futureFloor || !rawMeta.extractedFloorAnchor || extractedAnchorMismatch);
+
+    if (scopeMismatch || anchorMismatch || futureFloor || extractedAnchorMismatch || branchNeedsReset) {
+      if (scopeMismatch) {
+        store.items = [];
+        store.quests = [];
+        store.places = [];
+        store.notes = {};
+      } else {
+        store.items = store.items.filter(x => x?.from === 'manual');
+        store.quests = store.quests.filter(x => x?.from === 'manual');
+        store.places = store.places.filter(x => x?.from === 'manual');
+        for (const [k, v] of Object.entries(store.notes || {})) {
+          if (v?.from !== 'manual') delete store.notes[k];
+        }
+      }
+      store.world = { time: '', weather: '', location: '' };
+      store.extractedFloor = -1;
+      const stamped = {
+        ...store,
+        ownerScope: currentScope,
+        ownerChatId: currentChatId,
+        ownerIntegrity: currentIntegrity,
+        ownerAnchor: currentAnchor,
+        ownerLooseAnchor: currentLooseAnchor,
+        ownerFloorIdAnchor: currentFloor1Id,
+        extractedFloorAnchor: '',
+        ...(mainChat && (!currentChatId || !sameNormalizedChatId(mainChat, currentChatId)) ? { branchCleanedFor: currentChatId || mainChat } : {}),
+      };
+      memoryManualByChat.set(key, store);
+      if (c && typeof c.chatMetadata === 'object' && c.chatMetadata !== null) {
+        c.chatMetadata[META_KEY] = stamped;
+        try { (c.saveMetadataDebounced || c.saveMetadata)?.call(c)?.catch?.(() => {}); } catch { /* ignore */ }
+      }
+    } else if (rawMeta && c && typeof c.chatMetadata === 'object' && c.chatMetadata !== null) {
+      // Seamlessly upgrade legacy pre-1.0.74 metadata stamps in memory without touching user or extracted entries.
+      const needsUpgradeStamp = (currentChatId && !ownerChatId)
+        || (currentIntegrity && !ownerIntegrity)
+        || (currentLooseAnchor && !rawMeta.ownerLooseAnchor)
+        || (currentFloor1Id && !rawMeta.ownerFloorIdAnchor)
+        || (currentAnchor && rawMeta.ownerAnchor && rawMeta.ownerAnchor !== currentAnchor && anchorConfirmed);
+      if (needsUpgradeStamp) {
+        c.chatMetadata[META_KEY] = {
+          ...rawMeta,
+          ownerScope: currentScope || rawMeta.ownerScope || '',
+          ownerChatId: currentChatId || rawMeta.ownerChatId || '',
+          ownerIntegrity: currentIntegrity || rawMeta.ownerIntegrity || '',
+          ownerAnchor: currentAnchor || rawMeta.ownerAnchor || '',
+          ownerLooseAnchor: currentLooseAnchor || rawMeta.ownerLooseAnchor || '',
+          ownerFloorIdAnchor: currentFloor1Id || rawMeta.ownerFloorIdAnchor || '',
+        };
+      }
+    }
+    return store;
+  }
+
+  function writeManualStore(next) {
+    const normalized = normalizeManualStore(next);
+    const c = ctxOf(), key = chatKey(c);
+    const currentChatId = normalizeChatId(resolveChatId(c));
+    const mainChat = normalizeChatId(c?.chatMetadata?.main_chat);
+    memoryManualByChat.set(key, normalized);
+    if (c && typeof c.chatMetadata === 'object' && c.chatMetadata !== null) {
+      c.chatMetadata[META_KEY] = {
+        ...normalized,
+        ownerScope: resolveChatScope(c),
+        ownerChatId: currentChatId,
+        ownerIntegrity: String(c?.chatMetadata?.integrity || '').trim(),
+        ownerAnchor: computeChatAnchor(c?.chat),
+        ownerLooseAnchor: computeLooseChatAnchor(c?.chat),
+        ownerFloorIdAnchor: floorIdentityAnchor(c?.chat, 1),
+        extractedFloorAnchor: floorAnchor(c?.chat, normalized.extractedFloor),
+        ...(mainChat && (!currentChatId || !sameNormalizedChatId(mainChat, currentChatId)) ? { branchCleanedFor: currentChatId || mainChat } : {}),
+      };
+      try { (c.saveMetadataDebounced || c.saveMetadata)?.call(c)?.catch?.(() => {}); } catch { /* ignore */ }
+    }
+    return normalized;
+  }
+
+  function actionsFor(key = chatKey()) {
+    return [...(pendingByChat.get(key) || [])];
+  }
+
+  function ensureSameJournalChat(capturedOwnership, prevKey) {
+    if (disposed) throw Error('当前聊天已切换，请重试');
+    const nowCtx = ctxOf();
+    const nowKey = chatKey(nowCtx);
+    if (capturedOwnership?.hasOwner) {
+      const verdict = verifySameChatOwnership(capturedOwnership, nowCtx);
+      if (!verdict.same) {
+        throw Error(verdict.uncertain ? '当前聊天正在载入，请稍后重试' : '当前聊天已切换，请重试');
+      }
+      return adoptSameSaveKeyTransition(capturedOwnership, prevKey, nowCtx);
+    }
+    if (nowKey !== prevKey) throw Error('当前聊天已切换，请重试');
+    return nowKey;
+  }
+
+  function liveCardKeyOf(c = ctxOf()) {
+    if (!c) return '';
+    if (c.groupId !== undefined && c.groupId !== null && c.groupId !== '') {
+      return `group:${c.groupId}`;
+    }
+    const ch = c.characters?.[c.characterId];
+    return ch?.avatar && ch.avatar !== 'none' ? `card:${ch.avatar}` : '';
+  }
+
+  function currentCardKeys(c = ctxOf()) {
+    const keys = new Set();
+    const add = v => { const s = String(v || '').trim(); if (s) keys.add(s); };
+    const liveKey = liveCardKeyOf(c);
+    if (liveKey) add(liveKey);
+    const spaceKey = String(backend?.space?.key || '').trim();
+    const spaceMatchesLive = !liveKey || !spaceKey || spaceKey === liveKey;
+    if (spaceMatchesLive) {
+      add(spaceKey);
+      add(backend?.space?.save);
+      const here = backend?.here?.();
+      if (here && !here.pending) {
+        add(here.key);
+        add(here.save);
+      }
+    }
+    return keys;
+  }
+
+  function currentCardMemberNames(c = ctxOf()) {
+    const names = new Set();
+    const add = raw => {
+      const k = normRoleKey(raw);
+      if (k && !isPlaceholderJournalName(raw)) names.add(k);
+    };
+    const isGroup = c?.groupId !== undefined && c?.groupId !== null && c?.groupId !== '';
+    if (isGroup) {
+      const g = c.groups?.find?.(x => String(x?.id) === String(c.groupId));
+      for (const avatar of (g?.members || [])) {
+        const ch = c.characters?.find?.(x => x?.avatar === avatar);
+        if (ch?.name) add(ch.name);
+      }
+    } else {
+      add(cardName());
+    }
+    const liveKey = liveCardKeyOf(c);
+    const spaceKey = String(backend?.space?.key || '').trim();
+    if (!liveKey || !spaceKey || spaceKey === liveKey) {
+      for (const m of (backend?.space?.members || [])) add(m);
+    }
+    return names;
+  }
+
+  function scopeRolesForCard(rawRoles, c = ctxOf()) {
+    const activeKeys = currentCardKeys(c);
+    const memberNorms = currentCardMemberNames(c);
+    const roleGroups = Array.isArray(settings?.()?.roleGroups) ? settings().roleGroups : [];
+    const groupCardById = new Map();
+    for (const g of roleGroups) {
+      if (g?.id && g?.card) groupCardById.set(String(g.id), String(g.card).trim());
+    }
+    const scoped = [];
+    const ownRoleNames = new Set();
+    for (const r of (Array.isArray(rawRoles) ? rawRoles : [])) {
+      const rn = String(r?.name || '').trim();
+      if (!rn || isPlaceholderJournalName(rn)) continue;
+      const rCards = Array.isArray(r.cards) ? r.cards.map(x => String(x || '').trim()).filter(Boolean) : [];
+      const groupCard = r.group ? (groupCardById.get(String(r.group)) || '') : '';
+      const ownerKeys = groupCard && !rCards.includes(groupCard) ? [...rCards, groupCard] : rCards;
+      const isCardMember = memberNorms.has(normRoleKey(rn));
+      const matchesCard = activeKeys.size > 0 && ownerKeys.some(k => activeKeys.has(k));
+      // Strictly drop roles explicitly owned by OTHER character cards (unless they are an active group/card member).
+      if (activeKeys.size > 0 && ownerKeys.length > 0 && !matchesCard && !isCardMember) continue;
+      scoped.push(r);
+      if (matchesCard || isCardMember) ownRoleNames.add(normRoleKey(rn));
+    }
+    return { scoped, ownRoleNames, activeKeys };
+  }
+
+  async function snapshot() {
+    const c = ctxOf(), key = chatKey(c);
+    const capturedOwnership = captureChatOwnership(c);
+    const chat = Array.isArray(c?.chat) ? c.chat : [];
+    const spacePending = !!backend?.here?.()?.pending;
+    const rawRoles = spacePending
+      ? []
+      : (backend?.rolesHere?.() || backend?.seen?.routes || settings?.()?.routes || []);
+    const { scoped: roles, ownRoleNames, activeKeys } = scopeRolesForCard(rawRoles, c);
+    let storyFacts = [];
+    try {
+      const host = storyHost?.();
+      if (typeof host?.getFactCards === 'function') {
+        storyFacts = host.getFactCards();
+      } else {
+        const st = host?.snapshot?.();
+        if (st?.activated && Array.isArray(st.facts?.cards)) storyFacts = st.facts.cards;
+      }
+    } catch { /* Story App optional */ }
+
+    const knownNames = [
+      cardName(),
+      ...roles.map(r => r?.name).filter(Boolean),
+      ...storyFacts.filter(f => f?.kind === 'person').map(f => f.name),
+    ].filter(n => n && !isPlaceholderJournalName(n));
+
+    const extracted = extractMvuFromChat(chat, c?.chatMetadata || null);
+    const mvu = extracted.current
+      ? parseMvuState(extracted.current, extracted.previous, {
+        knownNames,
+        userName: userName(),
+        floor: extracted.floor,
+        source: extracted.source,
+      })
+      : null;
+
+    let wears = [];
+    try {
+      const w = await backend?.wardrobe?.();
+      if (Array.isArray(w?.wears)) {
+        wears = activeKeys.size
+          ? w.wears.filter(entry => !entry?.space || activeKeys.has(String(entry.space).trim()))
+          : w.wears;
+      }
+    } catch { /* wardrobe optional */ }
+
+    const activeKey = ensureSameJournalChat(capturedOwnership, key);
+    const liveCtx = ctxOf();
+    const liveChat = Array.isArray(liveCtx?.chat) ? liveCtx.chat : chat;
+    const isGroupChat = liveCtx?.groupId !== undefined && liveCtx?.groupId !== null && liveCtx?.groupId !== '';
+    const vn = vnHost?.();
+    const recentSlice = liveChat.slice(-40);
+    const recentCorpus = recentSlice.map(m => stripNoiseForRoleScan(m?.mes || '')).join('\n');
+    const chatNames = [];
+    const seenChatNames = new Set();
+    const pushChatName = raw => {
+      const n = String(raw || '').trim();
+      if (!n || isPlaceholderJournalName(n) || seenChatNames.has(n)) return;
+      seenChatNames.add(n);
+      chatNames.push(n);
+    };
+    for (const msg of recentSlice) {
+      if (!msg || msg.is_system || msg.is_user) continue;
+      if (msg.name) pushChatName(msg.name);
+    }
+    for (const r of roles) {
+      const rn = String(r?.name || '').trim();
+      if (!rn || isPlaceholderJournalName(rn)) continue;
+      const inCurrentCard = ownRoleNames.has(normRoleKey(rn));
+      if (tokenMentioned(recentCorpus, rn)) {
+        pushChatName(rn);
+        continue;
+      }
+      if (!ROLE_SEP_RE.test(rn)) continue;
+      const firstToken = rn.split(ROLE_SEP_RE)[0]?.trim() || '';
+      if (!firstToken || isPlaceholderJournalName(firstToken) || GENERIC_ROLE_TOKEN_RE.test(firstToken)) continue;
+      const minLen = inCurrentCard ? 2 : 3;
+      if (!LATIN_ONLY_RE.test(firstToken) && firstToken.length < minLen) continue;
+      if (tokenMentioned(recentCorpus, firstToken)) {
+        pushChatName(rn);
+      }
+    }
+
+    const view = buildJournalView({
+      mvu,
+      facts: storyFacts,
+      manual: readManualStore(),
+      roles,
+      wears,
+      chatNames,
+      userName: userName(),
+      cardName: cardName(),
+      isGroupChat,
+      pendingActions: actionsFor(activeKey),
+      totalFloors: liveChat.length,
+      spriteOf: name => vn?.bookSprite?.(name) || '',
+    });
+    return {...view, extracting, chatSync: chatSyncPref, chatKey: activeKey};
+  }
+
+  function setChatSync(enabled) {
+    chatSyncPref = enabled === true;
+    try { globalThis.localStorage?.setItem?.(CHAT_SYNC_KEY, chatSyncPref ? '1' : '0'); } catch { /* ignore */ }
+    emit({ kind: 'prefs' });
+    return chatSyncPref;
+  }
+
+  async function chatContextFor(memberNames = []) {
+    if (!chatSyncPref || disposed) return '';
+    try {
+      const view = await snapshot();
+      return chatSyncPref && !disposed ? journalChatContext(view, memberNames) : '';
+    } catch { return ''; }
+  }
+
+  function setItemPhoto(itemName, photoId = '') {
+    const key = normItemKey(itemName);
+    if (!key) throw Error('请先选择物品');
+    const store = readManualStore();
+    if (photoId) store.itemPhotos[key] = clip(photoId, 80);
+    else delete store.itemPhotos[key];
+    store.updatedAt = Date.now();
+    writeManualStore(store);
+    emit({ kind: 'manual' });
+    return snapshot();
+  }
+
+  function setAction({ kind, label, note = '', remove = false } = {}) {
+    const cleanKind = ['item', 'place', 'quest'].includes(kind) ? kind : '';
+    const cleanLabel = clip(label, 80);
+    if (!cleanKind || !cleanLabel) return actionsFor();
+    const key = chatKey();
+    const id = `${cleanKind}:${cleanLabel.toLowerCase()}`;
+    const current = [...(pendingByChat.get(key) || [])];
+    const idx = current.findIndex(a => a.id === id);
+    if (remove) {
+      if (idx >= 0) current.splice(idx, 1);
+    } else if (idx >= 0) {
+      current[idx] = { id, kind: cleanKind, label: cleanLabel, note: clip(note, 100), at: Date.now() };
+    } else {
+      if (current.length >= JOURNAL_ACTION_MAX) current.shift();
+      current.push({ id, kind: cleanKind, label: cleanLabel, note: clip(note, 100), at: Date.now() });
+    }
+    if (current.length) pendingByChat.set(key, current);
+    else pendingByChat.delete(key);
+    emit({ kind: 'actions' });
+    return [...current];
+  }
+
+  function clearActions() {
+    pendingByChat.delete(chatKey());
+    emit({ kind: 'actions' });
+    return [];
+  }
+
+  /** One-shot injection hook called by index.js inject(type, options, dryRun). */
+  function storyPlan(type = '', dryRun = false) {
+    const key = chatKey();
+    const list = pendingByChat.get(key) || [];
+    if (!list.length) return [];
+    const text = journalActionPrompt(list, userName());
+    if (!text) return [];
+    if (type && !['quiet', 'impersonate'].includes(type) && !dryRun) {
+      const used = [...list];
+      pendingByChat.delete(key);
+      const summary = used.map(a => `${a.kind === 'item' ? '出示' : a.kind === 'place' ? '前往' : '推进'}「${a.label}」`).join('、');
+      try { notice(`手账行动已带进这次正文：${summary}`); } catch { /* ignore */ }
+      emit({ kind: 'actions' });
+    }
+    return [{ key: 'sttts.entry.journal', text, position: 1, depth: 1, role: 0 }];
+  }
+
+  function saveManual(payload = {}) {
+    const store = readManualStore();
+    const kind = payload.kind;
+    const now = Date.now();
+    const id = clip(payload.id || '', 64) || `jm_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    if (kind === 'item') {
+      const name = clip(payload.name, 60);
+      if (!name) throw Error('请填写物品名称');
+      const entry = {
+        id,
+        name,
+        count: Math.max(1, Math.min(9999, Math.round(Number(payload.count) || 1))),
+        owner: clip(payload.owner || 'me', 40) || 'me',
+        description: clip(payload.description || '', 240),
+        from: 'manual',
+        at: now,
+      };
+      const idx = store.items.findIndex(x => x.id === id);
+      if (idx >= 0) store.items[idx] = entry; else store.items.unshift(entry);
+    } else if (kind === 'quest') {
+      const name = clip(payload.name, 80);
+      if (!name) throw Error('请填写任务或线索标题');
+      const entry = {
+        id,
+        name,
+        status: ['active', 'done', 'failed'].includes(payload.status) ? payload.status : 'active',
+        description: clip(payload.description || '', 260),
+        deadline: clip(payload.deadline || '', 40),
+        participants: String(payload.participants || '').split(/[、,，;；\s]+/).map(s => s.trim()).filter(Boolean).slice(0, 8),
+        from: 'manual',
+        at: now,
+      };
+      const idx = store.quests.findIndex(x => x.id === id);
+      if (idx >= 0) store.quests[idx] = entry; else store.quests.unshift(entry);
+    } else if (kind === 'place') {
+      const name = clip(payload.name, 50);
+      if (!name) throw Error('请填写地点名称');
+      const isCurrent = !!payload.isCurrent;
+      if (isCurrent) {
+        for (const p of store.places) p.isCurrent = false;
+        store.world.location = name;
+      }
+      const entry = {
+        id,
+        name,
+        description: clip(payload.description || '', 220),
+        isCurrent,
+        people: String(payload.people || '').split(/[、,，;；\s]+/).map(s => s.trim()).filter(Boolean).slice(0, 8),
+        from: 'manual',
+        at: now,
+      };
+      const idx = store.places.findIndex(x => x.id === id);
+      if (idx >= 0) store.places[idx] = entry; else store.places.unshift(entry);
+    } else if (kind === 'note') {
+      const name = clip(payload.name, 40);
+      if (!name) throw Error('请填写角色名');
+      store.notes[name] = {
+        situation: clip(payload.situation || '', 180),
+        attitude: clip(payload.attitude || '', 120),
+        goal: clip(payload.goal || '', 140),
+        secret: clip(payload.secret || '', 160),
+        memo: clip(payload.memo || '', 240),
+        from: 'manual',
+      };
+    } else {
+      throw Error('未知的手账记录类型');
+    }
+    store.updatedAt = now;
+    writeManualStore(store);
+    emit({ kind: 'manual' });
+    return snapshot();
+  }
+
+  function deleteManual(kind, id) {
+    const store = readManualStore();
+    if (kind === 'item') store.items = store.items.filter(x => x.id !== id);
+    else if (kind === 'quest') store.quests = store.quests.filter(x => x.id !== id);
+    else if (kind === 'place') store.places = store.places.filter(x => x.id !== id);
+    else if (kind === 'note') delete store.notes[String(id || '')];
+    store.updatedAt = Date.now();
+    writeManualStore(store);
+    emit({ kind: 'manual' });
+    return snapshot();
+  }
+
+  async function extractFromStory() {
+    if (extracting) throw Error('正在整理手账，请稍候');
+    const c = ctxOf(), key = chatKey(c);
+    const capturedOwnership = captureChatOwnership(c);
+    const chat = Array.isArray(c?.chat) ? c.chat : [];
+    const recent = [];
+    for (let i = Math.max(0, chat.length - 10); i < chat.length; i++) {
+      const m = chat[i];
+      if (!m || m.is_system || m.extra?.isHidden) continue;
+      const text = String(m.mes || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      if (!text) continue;
+      recent.push({ floor: i, speaker: m.is_user ? userName() : String(m.name || cardName() || '角色'), text });
+    }
+    if (!recent.length) throw Error('当前聊天里还没有可供整理的正文');
+    const targetExtractedFloor = chat.length - 1;
+    extracting = true;
+    emit({ kind: 'extracting', extracting: true });
+    try {
+      const prompt = buildJournalExtractPrompt({ recentMessages: recent.slice(-8), userName: userName(), cardName: cardName() });
+      const answer = await backend.generateText(c, { use: 'journal', prompt, trimNames: false, responseLength: 4096 });
+      ensureSameJournalChat(capturedOwnership, key);
+      const parsed = parseJournalExtractReply(answer);
+      ensureSameJournalChat(capturedOwnership, key);
+      const prev = readManualStore();
+      // Preserve user-written manual entries while replacing older auto-extracted entries.
+      const merged = emptyManualStore();
+      merged.updatedAt = Date.now();
+      merged.extractedFloor = targetExtractedFloor;
+      merged.world = {
+        time: parsed.world.time || prev.world.time,
+        weather: parsed.world.weather || prev.world.weather,
+        location: parsed.world.location || prev.world.location,
+      };
+      merged.items = [...prev.items.filter(x => x.from === 'manual'), ...parsed.items];
+      merged.quests = [...prev.quests.filter(x => x.from === 'manual'), ...parsed.quests];
+      merged.places = [...prev.places.filter(x => x.from === 'manual'), ...parsed.places];
+      merged.notes = { ...parsed.notes };
+      merged.itemPhotos = { ...(prev.itemPhotos || {}) };
+      for (const [k, v] of Object.entries(prev.notes)) if (v?.from === 'manual') merged.notes[k] = v;
+      writeManualStore(merged);
+      notice('已根据最近正文更新手账');
+      return snapshot();
+    } finally {
+      extracting = false;
+      emit({ kind: 'extracting', extracting: false });
+    }
+  }
+
+  function jumpFloor(floor) {
+    const idx = Number(floor);
+    if (!Number.isInteger(idx) || idx < 0) return false;
+    try {
+      const el = globalThis.document?.querySelector?.(`#chat .mes[mesid="${idx}"]`);
+      if (!el) return false;
+      el.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      if (typeof el.animate === 'function') {
+        el.animate([
+          { boxShadow: '0 0 0 0 rgba(58,156,240,0)' },
+          { boxShadow: '0 0 0 3px rgba(58,156,240,.65)' },
+          { boxShadow: '0 0 0 0 rgba(58,156,240,0)' },
+        ], { duration: 1400, easing: 'ease-out' });
+      }
+      return true;
+    } catch { return false; }
+  }
+
+  function notifyStoryChanged() {
+    emit({ kind: 'story' });
+  }
+
+  function dispose() {
+    disposed = true;
+    pendingByChat.clear();
+    memoryManualByChat.clear();
+  }
+
+  return {
+    snapshot,
+    setAction,
+    clearActions,
+    storyPlan,
+    saveManual,
+    deleteManual,
+    setItemPhoto,
+    setChatSync,
+    chatContextFor,
+    extractFromStory,
+    jumpFloor,
+    notifyStoryChanged,
+    dispose,
+  };
+}

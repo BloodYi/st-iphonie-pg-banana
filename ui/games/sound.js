@@ -1,0 +1,166 @@
+// 游戏音效: short sounds made on the spot with Web Audio (no sound files), soft enough to play over music. One audio
+// context for all the games, started by the first touch (browsers keep it silent before that). Sound on or off is
+// kept in this browser.
+
+const KEY = 'st-iphonie-game-sound';
+const NOTE = n => 440 * 2 ** ((n - 69) / 12);
+
+export function gameSounds(win) {
+  const Ctx = win.AudioContext || win.webkitAudioContext;
+  let audio = null, on = true, gestureUnlocked = false, noiseBuffer = null;
+  const lastAt = Object.create(null);
+  try { on = win.localStorage.getItem(KEY) !== 'off'; } catch { /* on */ }
+  const ready = () => {
+    if (!Ctx || !on) return null;
+    if (!audio) { try { audio = new Ctx(); noiseBuffer = null; } catch { return null; } }
+    if (audio.state === 'suspended') audio.resume?.().catch(() => {});
+    return audio;
+  };
+  const sharedNoiseBuffer = a => {
+    if (noiseBuffer && noiseBuffer.sampleRate === a.sampleRate) return noiseBuffer;
+    const frames = Math.max(1, Math.round(a.sampleRate * 0.65));
+    const buf = a.createBuffer(1, frames, a.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < frames; i++) data[i] = Math.random() * 2 - 1;
+    noiseBuffer = buf;
+    return buf;
+  };
+  /** A tone: freq (to: glides there), wave, when (s from now), length (s), level. Auto-disconnects on finish. */
+  function tone(a, {freq, to = 0, type = 'sine', at = 0, len = .1, level = .12}) {
+    const t = a.currentTime + .005 + at, osc = a.createOscillator(), gain = a.createGain();
+    osc.type = type; osc.frequency.setValueAtTime(freq, t);
+    if (to) osc.frequency.exponentialRampToValueAtTime(to, t + len);
+    gain.gain.setValueAtTime(0, t); gain.gain.linearRampToValueAtTime(level, t + .006); gain.gain.exponentialRampToValueAtTime(.0008, t + len);
+    osc.connect(gain).connect(a.destination);
+    osc.onended = () => { try { osc.disconnect?.(); gain.disconnect?.(); } catch { /* ignore */ } };
+    osc.start(t); osc.stop(t + len + .02);
+  }
+  /** A burst of noise through a band: reuses one cached noise buffer per AudioContext (zero per-call Float32Array allocs). */
+  function noise(a, {freq = 1200, at = 0, len = .08, level = .2, q = 1.2}) {
+    const t = a.currentTime + .005 + at;
+    const buf = sharedNoiseBuffer(a);
+    const src = a.createBufferSource(), band = a.createBiquadFilter(), gain = a.createGain();
+    src.buffer = buf; band.type = 'bandpass'; band.frequency.value = freq; band.Q.value = q;
+    gain.gain.setValueAtTime(level, t);
+    gain.gain.exponentialRampToValueAtTime(.001, t + Math.max(.015, len));
+    src.connect(band).connect(gain).connect(a.destination);
+    src.onended = () => { try { src.disconnect?.(); band.disconnect?.(); gain.disconnect?.(); } catch { /* ignore */ } };
+    const maxOffset = Math.max(0, (buf.duration || 0.65) - len - 0.01);
+    const offset = maxOffset > 0 ? Math.random() * maxOffset : 0;
+    src.start(t, offset, Math.max(.015, len));
+  }
+  const notes = (a, list, {type = 'triangle', gap = .09, len = .16, level = .1} = {}) => list.forEach((n, i) => tone(a, {freq: NOTE(n), type, at: i * gap, len, level}));
+  const SOUNDS = {
+    tap: a => tone(a, {freq: 880, type: 'triangle', len: .05, level: .06}),
+    slide: a => { noise(a, {freq: 900, len: .06, level: .12}); tone(a, {freq: 330, to: 420, type: 'triangle', len: .07, level: .05}); },
+    // 2048: higher for bigger tiles.
+    merge: (a, {value = 4} = {}) => { const n = 60 + Math.min(14, Math.log2(value)) * 2; tone(a, {freq: NOTE(n), to: NOTE(n + 7), type: 'sine', len: .12, level: .12}); },
+    eat: a => notes(a, [76, 83], {type: 'square', gap: .05, len: .07, level: .045}),
+    turn: a => tone(a, {freq: 620, type: 'square', len: .035, level: .035}),
+    drop: a => { noise(a, {freq: 300, len: .12, level: .25}); tone(a, {freq: 150, to: 70, len: .14, level: .12}); },
+    line: (a, {count = 1} = {}) => notes(a, [72, 76, 79, 84].slice(0, 1 + count), {type: 'square', gap: .06, len: .12, level: .05}),
+    bounce: a => tone(a, {freq: 440, type: 'square', len: .04, level: .05}),
+    brick: a => tone(a, {freq: 990, to: 1250, type: 'triangle', len: .06, level: .07}),
+    miss: a => notes(a, [64, 60], {type: 'triangle', gap: .1, len: .16, level: .08}),
+    flip: a => noise(a, {freq: 2400, len: .05, level: .16, q: .8}),
+    match: a => notes(a, [79, 84], {type: 'sine', gap: .07, len: .18, level: .1}),
+    place: a => { noise(a, {freq: 1800, len: .04, level: .3, q: 2}); tone(a, {freq: 220, to: 180, len: .07, level: .08}); },
+    open: a => tone(a, {freq: 700, type: 'triangle', len: .04, level: .06}),
+    flag: a => notes(a, [81, 86], {type: 'square', gap: .04, len: .05, level: .04}),
+    boom: a => { noise(a, {freq: 140, len: .6, level: .7, q: .5}); tone(a, {freq: 90, to: 35, len: .5, level: .15}); },
+    win: a => notes(a, [72, 76, 79, 84, 88], {type: 'triangle', gap: .08, len: .24, level: .1}),
+    lose: a => notes(a, [67, 63, 60, 55], {type: 'triangle', gap: .12, len: .22, level: .09}),
+    // Minecart retro chiptune & decompression tactile foley
+    jump: a => tone(a, {freq: 250, to: 590, type: 'square', len: .095, level: .048}),
+    coin: (a, {combo = 0} = {}) => {
+      const shift = Math.min(10, Math.max(0, Math.floor(combo)));
+      tone(a, {freq: NOTE(83 + shift), to: NOTE(88 + shift), type: 'square', len: .075, level: .042});
+    },
+    spring: a => tone(a, {freq: 220, to: 860, type: 'triangle', len: .14, level: .085}),
+    boost: a => { noise(a, {freq: 1800, len: .08, level: .12, q: 1.4}); tone(a, {freq: 420, to: 980, type: 'sawtooth', len: .11, level: .045}); },
+    shield: a => notes(a, [74, 79, 86, 91], {type: 'triangle', gap: .04, len: .1, level: .06}),
+    star: a => notes(a, [76, 80, 83, 88, 92], {type: 'square', gap: .045, len: .1, level: .048}),
+    hurt: a => { noise(a, {freq: 420, len: .16, level: .32, q: .8}); tone(a, {freq: 210, to: 75, type: 'sawtooth', len: .2, level: .075}); },
+    pop: (a, {gold = false} = {}) => {
+      const f = gold ? 760 : 420 + Math.random() * 200;
+      noise(a, {freq: f * 2.4, len: .035, level: .26, q: 1.6});
+      tone(a, {freq: f, to: f * 1.9, type: 'sine', len: .055, level: .11});
+      if (gold) notes(a, [84, 88, 91], {type: 'triangle', gap: .04, len: .12, level: .07});
+    },
+    wood: (a, {pitch = 0} = {}) => {
+      const base = 360 * 2 ** (pitch / 12);
+      tone(a, {freq: base, to: base * .84, type: 'triangle', len: .11, level: .16});
+      tone(a, {freq: base * 2.18, to: base * 1.9, type: 'sine', len: .055, level: .08});
+      noise(a, {freq: 1450, len: .022, level: .16, q: 2.5});
+    },
+    click: (a, {style = 'blue', on = true, step = 0} = {}) => {
+      if (style === 'brown') { noise(a, {freq: 1900, len: .026, level: .2, q: 2.1}); tone(a, {freq: 240, to: 130, type: 'triangle', len: .045, level: .09}); }
+      else if (style === 'red') { noise(a, {freq: 900, len: .028, level: .16, q: 1.4}); tone(a, {freq: 170, to: 110, type: 'sine', len: .04, level: .08}); }
+      else if (style === 'toggle-metal' || style === 'toggle') {
+        const hi = on ? 880 : 560;
+        noise(a, {freq: on ? 3200 : 2200, len: .024, level: .3, q: 2.8});
+        tone(a, {freq: hi, to: hi * .62, type: 'square', len: .032, level: .055});
+        tone(a, {freq: on ? 280 : 190, to: 110, type: 'triangle', at: .008, len: .045, level: .09});
+      } else if (style === 'toggle-rocker') {
+        noise(a, {freq: on ? 1400 : 1050, len: .034, level: .26, q: 1.5});
+        tone(a, {freq: on ? 320 : 230, to: on ? 210 : 140, type: 'triangle', len: .055, level: .13});
+      } else if (style === 'toggle-flip') {
+        noise(a, {freq: 4200, len: .018, level: .28, q: 3.4});
+        tone(a, {freq: on ? 1680 : 1260, to: on ? 1960 : 980, type: 'sine', len: .065, level: .08});
+        tone(a, {freq: 420, to: 260, type: 'square', len: .022, level: .04});
+      } else if (style === 'dial-lens') {
+        const f = 1480 + (step % 8) * 75;
+        noise(a, {freq: 4600, len: .014, level: .22, q: 4.0});
+        tone(a, {freq: f, to: f * .82, type: 'triangle', len: .024, level: .065});
+      } else if (style === 'dial-safe') {
+        const zero = (step % 8) === 0;
+        noise(a, {freq: 820, len: .032, level: .26, q: 2.2});
+        tone(a, {freq: zero ? 520 : 210 + (step % 8) * 14, to: zero ? 780 : 135, type: 'triangle', len: zero ? .09 : .05, level: .13});
+        if (zero) tone(a, {freq: 1040, type: 'sine', at: .02, len: .11, level: .07});
+      } else if (style === 'dial-wheel') {
+        noise(a, {freq: 1150, len: .018, level: .18, q: 1.6});
+        tone(a, {freq: 290 + (step % 4) * 28, to: 185, type: 'sine', len: .03, level: .09});
+      } else { noise(a, {freq: 3400, len: .022, level: .32, q: 2.8}); tone(a, {freq: 1120, to: 680, type: 'square', len: .025, level: .05}); tone(a, {freq: 240, to: 150, type: 'triangle', at: .012, len: .04, level: .07}); }
+    },
+    squish: (a, {heavy = false} = {}) => {
+      const lo = heavy ? 140 : 190, hi = heavy ? 310 : 410;
+      tone(a, {freq: lo, to: hi, type: 'sine', len: .11, level: .1});
+      tone(a, {freq: hi, to: lo * 1.15, type: 'sine', at: .08, len: .1, level: .07});
+    },
+    chime: (a, {step = 0, big = false} = {}) => {
+      const pent = [60, 62, 64, 67, 69, 72, 74, 76, 79, 81, 84, 86, 88];
+      const note = pent[Math.max(0, Math.min(pent.length - 1, Math.round(step)))];
+      tone(a, {freq: NOTE(note), type: 'sine', len: big ? .28 : .13, level: big ? .11 : .07});
+      if (big) tone(a, {freq: NOTE(note + 12), type: 'triangle', at: .035, len: .22, level: .06});
+    },
+  };
+  const THROTTLE_S = {coin: .028, bounce: .025, brick: .028, pop: .025, merge: .03, chime: .025};
+  return {
+    unlock() {
+      if (gestureUnlocked && audio && audio.state === 'running') return;
+      const a = ready();
+      if (!a || gestureUnlocked && a.state === 'running') return;
+      try {
+        const silent = a.createBufferSource();
+        silent.buffer = a.createBuffer(1, 1, 22050); silent.connect(a.destination);
+        silent.onended = () => { try { silent.disconnect?.(); } catch { /* ignore */ } };
+        silent.start();
+        gestureUnlocked = true;
+      } catch { /* resume alone is enough on browsers without a buffer source */ }
+    },
+    play(name, options) {
+      const a = ready();
+      if (!a || !SOUNDS[name]) return;
+      const minGap = THROTTLE_S[name];
+      if (minGap && a.currentTime > 0) {
+        const prev = lastAt[name] ?? -1;
+        if (a.currentTime - prev < minGap) return;
+        lastAt[name] = a.currentTime;
+      }
+      try { SOUNDS[name](a, options); } catch { /* a sound is never worth an error */ }
+    },
+    get on() { return on; },
+    set on(value) { on = !!value; try { win.localStorage.setItem(KEY, on ? 'on' : 'off'); } catch { /* this visit only */ } if (!on) audio?.suspend?.().catch(() => {}); },
+    close() { audio?.close?.().catch(() => {}); audio = null; noiseBuffer = null; gestureUnlocked = false; },
+  };
+}
