@@ -885,7 +885,7 @@ export function drawApp(ctx) {
         characters: people.filter(c => c.prompt.trim()).map(({name, ...c}) => ({...c})),
         params: eng() === 'nai' ? {...state().params, seed} : {seed}, name: engineName().replace(/\s+/g, ''), label: '绘图 App · ' + (words.trim().slice(0, 24) || s.name),
         source: {prompt: words, negative, characters: structuredClone(people), params: {...state().params}, styleId: styleId()},
-        ...(extra.base ? {base: extra.base} : {}), ...(extra.refs.length ? {refs: extra.refs} : {}), ...(extra.focus ? {focus: extra.focus} : {})
+        ...(extra.base ? {base: extra.base} : {}), ...(extra.refs.length ? {refs: extra.refs} : {}), ...(extra.pgRefSubjectsOnly ? {pgRefSubjectsOnly: true} : {}), ...(extra.focus ? {focus: extra.focus} : {})
       }, count, paid === true);
     } finally {
       submitting = false;

@@ -78,7 +78,7 @@ function place(position) {
 /** One English request for GPT from the picture: scene tags, then each person's tags and place in the frame. Reference
  *  pictures go by their order (image 1, image 2 …), each with what the user wrote it is. 角色参考图 ({role: true}) show
  *  only what the people look like, and each person says which image is theirs (character.image). */
-export function gptPrompt({prompt = '', characters = [], refs = []} = {}) {
+export function gptPrompt({prompt = '', characters = [], refs = [], pgRefSubjectsOnly = false} = {}) {
   const scene = plainTags(prompt), people = characters.map(c => ({tags: plainTags(c.prompt), where: place(c.position), image: c.image > 0 ? c.image : 0})).filter(c => c.tags || c.image);
   const lines = [refs.length
     ? 'Draw one illustration described by the Danbooru-style tags and short phrases below. Follow them closely, with no text, no captions, and no watermark.'
@@ -89,7 +89,10 @@ export function gptPrompt({prompt = '', characters = [], refs = []} = {}) {
       : `${refs.length} reference images are attached in order, image 1 to image ${refs.length}. Each shows what one of the characters looks like: ${each} the images.`);
     refs.forEach((r, i) => { const label = String(r?.label || '').replace(/\s+/g, ' ').trim(); if (label) lines.push(`Image ${i + 1}: ${label}.`); });
   } else if (refs.length) {
-    lines.push(refs.length === 1 ? 'One reference image is attached (image 1). Keep the look of the characters, things and style it shows.'
+    if (pgRefSubjectsOnly) lines.push(refs.length === 1
+      ? 'One reference image is attached (image 1). Use it only for the subjects, pose and composition. Follow the requested art style from the text; do not copy the reference image’s rendering style or medium.'
+      : `${refs.length} reference images are attached in order, image 1 to image ${refs.length}. Use them only for the subjects, poses and composition. Follow the requested art style from the text; do not copy the reference images’ rendering style or medium.`);
+    else lines.push(refs.length === 1 ? 'One reference image is attached (image 1). Keep the look of the characters, things and style it shows.'
       : `${refs.length} reference images are attached in order, image 1 to image ${refs.length}. Keep the look of the characters, things and style they show.`);
     refs.forEach((r, i) => { const label = String(r?.label || '').replace(/\s+/g, ' ').trim(); if (label) lines.push(`Image ${i + 1}: ${label}.`); });
   }

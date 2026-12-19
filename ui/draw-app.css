@@ -140,3 +140,9 @@
 .pg-edit-pictures figcaption{margin:4px 0;color:var(--ink2);font-size:12px}
 .pg-edit-source-actions{margin:7px 0;display:flex;justify-content:flex-start;gap:8px;flex-wrap:wrap}
 .pg-edit-actions{display:flex;gap:8px;flex-wrap:wrap}
+
+.pg-edit-final{margin:8px 0 2px;padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:var(--card2)}
+.pg-edit-final summary{cursor:pointer;font-size:13px;font-weight:700}
+.pg-edit-final summary small{margin-inline-start:5px;color:var(--ink2);white-space:nowrap}
+.pg-edit-final pre{max-height:150px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;font-size:12px;line-height:1.5;margin:8px 0 0}
+.pg-edit-overlay [data-pg-word-error][hidden]{display:none}

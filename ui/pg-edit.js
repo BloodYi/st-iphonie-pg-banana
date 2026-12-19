@@ -1,8 +1,8 @@
-import {btn, esc, field, select, textArea} from './common.js';
+import {btn, field, select, textArea} from './common.js';
 import {icon} from './icons.js';
 import {loadImage} from './draw-images.js';
 import {saveFile} from '../download.js';
-import {PG_EDIT_INPUT_MAX, PG_EDIT_SEND_MAX, PG_EDIT_SIDE, PG_EDIT_PIXELS, PG_EDIT_PROMPT_MAX, pgEditMime, pgEditAspect} from '../core/pg-edit.js';
+import {PG_EDIT_INPUT_MAX, PG_EDIT_SEND_MAX, PG_EDIT_SIDE, PG_EDIT_PIXELS, PG_EDIT_PROMPT_MAX, PG_EDIT_STYLE_WORDS_MAX, PG_EDIT_STYLES, pgEditMime, pgEditAspect, pgEditPrompt} from '../core/pg-edit.js';
 
 export const pgEditEntry = () => btn('pg-edit', icon('paint') +
   '<span><strong>PG Banana 图生图</strong><small>选一张底图，按指令改图</small></span>' + icon('next'), 'list-row pg-edit-entry', 'aria-haspopup="dialog"');
@@ -68,6 +68,11 @@ export function openPgEdit(ctx) {
     btn('pg-edit-pick', '选择本地底图') + btn('pg-edit-remove', '移除底图', 'text-button', 'hidden') + '</div>' +
     '<p class="hint">PNG、JPEG、WebP，限 1 张、10 MB。底图在本地移除元数据、缩到长边不超过 2048 像素，不会保存到相册。</p>' +
     field('改图指令', textArea('pg-edit-prompt', '', 'rows="3" maxlength="' + PG_EDIT_PROMPT_MAX + '" placeholder="例如：把背景改成雨后的街道，保留人物脸和衣服"')) +
+    field('画风', select('pg-edit-style', 'none', Object.entries(PG_EDIT_STYLES).map(([id, s]) => [id, s.label]))) +
+    field('自定义风格词（可选）', textArea('pg-edit-style-words', '', 'rows="2" maxlength="' + PG_EDIT_STYLE_WORDS_MAX + '" placeholder="例如哑光材质、柔和电影光"')) +
+    '<p class="hint">优先按改图指令，再按自定义词、所选画风。画风是给模型的指令，不能保证每次完全一致。</p>' +
+    '<details class="pg-edit-final"><summary>预览实际发送的提示词 <small data-pg-final-count></small></summary>' +
+    '<pre data-pg-final></pre></details><p class="hint error-copy" data-pg-word-error role="status" hidden></p>' +
     field('输出画幅', select('pg-edit-aspect', 'auto', [['auto', '接近底图'], ['1:1', '方图 1:1'], ['3:2', '横图 3:2'], ['2:3', '竖图 2:3']])) +
     '</div><p class="hint" data-pg-status role="status" aria-live="polite"></p>' +
     '<div class="actions pg-edit-actions">' + btn('pg-edit-run', '生成 1 张', 'primary', 'disabled') +
@@ -77,6 +82,10 @@ export function openPgEdit(ctx) {
   const action = a => q('[data-action=pg-edit-' + a + ']');
   const targetEl = q('[data-field=pg-edit-target]'), promptEl = q('[data-field=pg-edit-prompt]'), aspectEl = q('[data-field=pg-edit-aspect]');
   const fileEl = q('[data-pg-file]'), sourceFig = q('[data-pg-source]'), outputFig = q('[data-pg-output]');
+  const styleEl = q('[data-field=pg-edit-style]'), styleWordsEl = q('[data-field=pg-edit-style-words]');
+  const preview = q('[data-pg-final]'), counter = q('[data-pg-final-count]'), wordError = q('[data-pg-word-error]');
+  const finalWords = () => pgEditPrompt({instruction: promptEl.value, style: styleEl.value, styleWords: styleWordsEl.value});
+
   const ctl = new win.AbortController();
   let busy = false, reading = false, source, output, sourceUrl, outputUrl;
   const selected = () => targets.find(p => p.id === targetEl.value);
@@ -88,8 +97,15 @@ export function openPgEdit(ctx) {
   };
   function controls() {
     const frozen = busy || reading;
-    for (const el of [targetEl, promptEl, aspectEl, fileEl, action('pick'), action('remove')]) el.disabled = frozen;
-    action('run').disabled = frozen || !source || !promptEl.value.trim() || !selected();
+    for (const el of [targetEl, promptEl, styleEl, styleWordsEl, aspectEl, fileEl, action('pick'), action('remove')]) el.disabled = frozen;
+    let full = '', error = '';
+    try { full = finalWords(); } catch (e) { error = e.message; }
+    if (full.length > PG_EDIT_PROMPT_MAX) error = '合成后的提示词超过 4000 字，请缩短后再生成。';
+    preview.textContent = full || '填写改图指令后，这里会显示实际发送的文字。';
+    counter.textContent = full ? full.length + ' / ' + PG_EDIT_PROMPT_MAX : '';
+    wordError.textContent = error;
+    wordError.hidden = !error;
+    action('run').disabled = frozen || !source || !full || !!error || !selected();
     action('pick').textContent = source ? '更换底图' : '选择本地底图';
     action('remove').hidden = !source;
     action('download').hidden = !output;
@@ -104,6 +120,8 @@ export function openPgEdit(ctx) {
   dialog.onClose(() => { ctl.abort(); unurl(sourceUrl); unurl(outputUrl); source = output = null; });
   targetEl.addEventListener('change', controls);
   promptEl.addEventListener('input', controls);
+  styleEl.addEventListener('change', controls);
+  styleWordsEl.addEventListener('input', controls);
   fileEl.addEventListener('change', async () => {
     const file = fileEl.files?.[0];
     fileEl.value = '';
@@ -133,14 +151,15 @@ export function openPgEdit(ctx) {
     labelPriorOutput(); info('底图已移除。'); controls();
   });
   action('run').addEventListener('click', async () => {
-    const target = selected(), prompt = promptEl.value.trim();
-    if (busy || reading || !source || !target || !prompt) return;
+    if (action('run').disabled) return;
+    const target = selected(), prompt = finalWords();
+    if (busy || reading || !source || !target || !prompt || prompt.length > PG_EDIT_PROMPT_MAX) return;
     const base = source, aspect = aspectEl.value === 'auto' ? base.aspect : aspectEl.value;
     busy = true;
     controls();
     try {
       const agreed = await ctx.confirm('发送底图并生成 1 张？',
-        '将处理后的底图和改图指令发送到 ' + target.address + '（' + target.model + '）。按该 PG 网关计费，不使用 NovelAI 或正文设置。', {over: true});
+        '将处理后的底图和预览中的提示词发送到 ' + target.address + '（' + target.model + '）。按该 PG 网关计费，不使用 NovelAI 或正文设置。', {over: true});
       if (!agreed || !dialog.live) return;
       labelPriorOutput(); controls();
       info('PG 正在改图。关闭只会停止本地等待；网关若已接单，仍可能计费。');

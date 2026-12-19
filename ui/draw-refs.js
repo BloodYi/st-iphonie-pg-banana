@@ -8,6 +8,7 @@ import {saveFile, zipFiles} from '../download.js';
 import {isV5, takesReference, referenceTitle, referenceCaption, REFERENCE_ANLAS, REFERENCE_KINDS, MAX_REFERENCES, NAI_MAX_PIXELS} from '../core/novelai.js';
 import {readZip} from '../core/model-files.js';
 import {GPT_MAX_REFS, gptTakesRefs} from '../core/image-engines.js';
+import {isPG} from '../core/pg-banana.js';
 import {fitBase, fitReference, fitGptReference, pickPicture, maskEditor, focusedBase, padBase} from './draw-images.js';
 
 const KINDS = [['character', '角色'], ['style', '画风'], ['both', '角色+画风']];
@@ -20,6 +21,7 @@ export function refPanel({ctx, api, rerender, shown}) {
   const model = () => api.getState().draw.params.model;
   /** GPT's: [{image, type, preview, label}]. */
   const gptRefs = [];
+  let pgRefSubjectsOnly = false;
   const gpt = () => api.getState().draw.engine === 'gpt', gptModel = () => api.getState().draw.gpt.model;
 
   /** Is part of the base drawn again: a mask, or a 聚焦 box (which is all drawn again when nothing is painted in it). */
@@ -59,7 +61,7 @@ export function refPanel({ctx, api, rerender, shown}) {
       + `<div class="ref-zip"><div class="ref-zip-label">参考图压缩包 ${help('压缩包保存每张图、参考类型和当前模型的参考设置。也可以导入 NovelAI 官网导出的包。')}</div><div class="ref-zip-actions"><label class="secondary file-button">${icon('upload')}导入<input type="file" data-ref-zip accept=".zip,application/zip" aria-label="导入${referenceTitle(model())}压缩包"></label>${refs.length ? btn('ref-export', icon('download') + '导出全部', 'secondary') : ''}</div></div>`;
   }
   function gptHTML() {
-    const g = api.getState().draw.gpt, takes = gptTakesRefs(g.model);
+    const g = api.getState().draw.gpt, takes = gptTakesRefs(g.model), pg = isPG(g.model);
     const cards = gptRefs.map((r, i) => `<div class="ref-card"><div class="ref-thumb"><img src="${esc(r.preview)}" alt="图 ${i + 1}"><span class="ref-num">图 ${i + 1}</span></div>
       <div class="ref-main"><label class="field"><span>这是什么</span><input type="text" data-ref-label data-index="${i}" maxlength="80" value="${esc(r.label)}" placeholder="可不填" aria-label="图 ${i + 1} 是什么"></label>
         <div class="actions ref-actions">${i ? btn('ref-up', icon('up') + '往前', 'text-button', `data-index="${i}"`) : ''}${btn('ref-remove', icon('trash') + '去掉', 'text-button', `data-index="${i}"`)}</div></div></div>`).join('');
@@ -67,9 +69,13 @@ export function refPanel({ctx, api, rerender, shown}) {
     return `<div class="ref-section gpt-refs"><p class="hint ref-about" data-keep-hint>放几张图给 GPT 照着画：角色、衣服、物件、画风都行，最多 ${GPT_MAX_REFS} 张。按顺序是图 1、图 2……，提示词里可以直接写「图 1 的女孩坐在图 2 的沙发上」；填了「这是什么」的，会一起告诉 GPT。</p>`
       + (takes ? '' : `<p class="hint ref-note" data-keep-hint>${icon('alert')}${esc(g.model)} 不能带参考图。在「参数」里换成 gpt-image 模型才会生效。</p>`)
       + (/^\/proxy\//.test(g.url) ? `<p class="hint ref-note" data-keep-hint>${icon('alert')}GPT 的接口地址是酒馆转发（/proxy/ 开头），转发带不了图：要用参考图，接口地址得填直连的中转。</p>` : '')
+      + (pg && gptRefs.length ? '<div class="setting-row"><span>参考图范围</span>' +
+          btn('ref-pg-scope', pgRefSubjectsOnly ? '人物与构图' : '含画风（默认）', 'chip-button',
+            'aria-label="只参考人物与构图，不参考画风" aria-pressed="' + pgRefSubjectsOnly + '"') + '</div>' +
+          '<p class="hint ref-note">需要从 2D 改为 3D 时，可选择只参考人物与构图，再在正面提示词写明 3D 画风。</p>' : '')
       + cards
       + (gptRefs.length >= GPT_MAX_REFS ? '' : gptRefs.length ? `<div class="actions">${add}</div>` : `<div class="ref-empty"><div class="actions">${add}</div></div>`)
-      + (gptRefs.length && takes ? `<p class="hint ref-cost" data-keep-hint>${icon('alert')}带参考图时走 GPT 的改图接口（/images/edits），中转要支持它；参考图算进输入的费用，图越多越贵。</p>` : '')
+      + (gptRefs.length && takes ? `<p class="hint ref-cost" data-keep-hint>${icon('alert')}${pg ? '参考图会发到当前 PG Banana 网关，费用按该网关计算。' : '带参考图时走 GPT 的改图接口（/images/edits），中转要支持它；参考图算进输入的费用，图越多越贵。'}</p>` : '')
       + '</div>';
   }
   /** A fold of this tab: closed until it holds something (or is opened), its state on the right of its title. */
@@ -221,6 +227,7 @@ export function refPanel({ctx, api, rerender, shown}) {
         case 'ref-add': if (gpt()) await addGptRefs(await pickPicture(ctx, api, '选参考图', {multiple: GPT_MAX_REFS - gptRefs.length})); else await addRef(await pickPicture(ctx, api, '选一张参考图')); return true;
         case 'ref-add-shown': if (gpt()) await addGptRefs(await shownBlob()); else await addRef(await shownBlob()); return true;
         case 'ref-remove': (gpt() ? gptRefs : refs).splice(i, 1); rerender(); return true;
+        case 'ref-pg-scope': if (gpt() && isPG(gptModel()) && gptRefs.length) { pgRefSubjectsOnly = !pgRefSubjectsOnly; rerender(); } return true;
         case 'ref-up': if (i > 0 && gptRefs[i]) { [gptRefs[i - 1], gptRefs[i]] = [gptRefs[i], gptRefs[i - 1]]; rerender(); } return true;
         case 'ref-kind': refs[i].kind = el.dataset.kind; rerender(); return true;
         case 'ref-export': await exportRefs(); return true;
@@ -272,7 +279,10 @@ export function refPanel({ctx, api, rerender, shown}) {
     },
     /** What goes with the next drawing: NovelAI's base and references, or GPT's references. */
     async payload() {
-      if (gpt()) return {base: null, refs: gptTakesRefs(gptModel()) ? gptRefs.map(r => ({image: r.image, type: r.type, label: r.label.trim()})) : []};
+      if (gpt()) {
+        const selected = gptTakesRefs(gptModel()) ? gptRefs.map(r => ({image: r.image, type: r.type, label: r.label.trim()})) : [];
+        return {base: null, refs: selected, ...(selected.length && isPG(gptModel()) && pgRefSubjectsOnly ? {pgRefSubjectsOnly: true} : {})};
+      }
       const v5 = isV5(model());
       const asked = await Promise.all(usedRefs().map(async r => ({image: (await fittedRef(r, v5)).image, kind: r.kind, strength: v5 ? r.strengthV5 : r.strength, fidelity: r.fidelity, sameOutfit: r.sameOutfit})));
       if (base?.focus) { const {request, compose} = await focusedBase(ctx.win, base); return {base: request, refs: asked, focus: compose}; }
