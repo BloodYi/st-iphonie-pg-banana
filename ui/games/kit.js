@@ -2,11 +2,15 @@
 // sharp on any screen, and a loop that stops when the game is left.
 
 const KEY = 'st-iphonie-games';
-/** Best scores and saved games, per browser (only a convenience: a private window keeps none). */
+const SAVE_PREFIX = 'st-iphonie-game:';
+/** Best scores and saved games, per browser (only a convenience: a private window keeps none).
+ *  Each game's active board snapshot is stored under its own key (`st-iphonie-game:<id>`) so saving one move never
+ *  re-serializes all games into a single giant localStorage write. */
 export function store(win, report = () => {}) {
   // A storage that fails is told once (to the 日志), not on every move.
   let readFailed = false, writeFailed = false;
   let lastRaw = null, cached = null;
+  const savedCache = new Map();
   const read = () => {
     try {
       const raw = win.localStorage.getItem(KEY) || '{}';
@@ -29,12 +33,49 @@ export function store(win, report = () => {}) {
       if (!writeFailed) { writeFailed = true; report({kind: '小游戏存档保存', message: error.message}); }
     }
   };
+  const readSaved = id => {
+    try {
+      const raw = win.localStorage.getItem(SAVE_PREFIX + id);
+      if (raw !== null) {
+        const prev = savedCache.get(id);
+        if (prev && prev.raw === raw) return prev.val;
+        const val = JSON.parse(raw);
+        savedCache.set(id, {raw, val});
+        return val;
+      }
+    } catch (error) {
+      if (!readFailed) { readFailed = true; report({kind: '小游戏存档读取', message: error.message}); }
+    }
+    return read()[id]?.saved || null;
+  };
+  const writeSaved = (id, state) => {
+    try {
+      if (state) {
+        const raw = JSON.stringify(state);
+        const prev = savedCache.get(id);
+        if (prev && prev.raw === raw && !writeFailed) return;
+        win.localStorage.setItem(SAVE_PREFIX + id, raw);
+        savedCache.set(id, {raw, val: state});
+      } else {
+        savedCache.delete(id);
+        win.localStorage.removeItem(SAVE_PREFIX + id);
+      }
+      writeFailed = false;
+    } catch (error) {
+      if (!writeFailed) { writeFailed = true; report({kind: '小游戏存档保存', message: error.message}); }
+    }
+  };
   return {
     best: id => Number(read()[id]?.best) || 0,
     // One storage read for the entire shelf, even with large saved boards.
     summary(ids) {
       const all = read();
-      return new Map(ids.map(id => [id, {best: Number(all[id]?.best) || 0, saved: !!all[id]?.saved}]));
+      return new Map(ids.map(id => {
+        const meta = all[id];
+        const record = {best: Number(meta?.best) || 0, saved: !!(meta?.has || meta?.saved)};
+        if (Number.isFinite(meta?.lastPlayed)) record.lastPlayed = meta.lastPlayed;
+        return [id, record];
+      }));
     },
     /** Keeps the score when it beats the best; true when it did. lower: smaller is better (times, moves). */
     offer(id, score, {lower = false} = {}) {
@@ -42,26 +83,60 @@ export function store(win, report = () => {}) {
       if (!(score > 0) || (was && (lower ? score >= was : score <= was))) return false;
       all[id] = {...all[id], best: score}; write(all); return true;
     },
-    played(id) { const all = read(); all[id] = {...all[id], plays: (Number(all[id]?.plays) || 0) + 1}; write(all); },
-    /** The game left off (its state), to go on with next time; null when there is none. */
-    saved: id => read()[id]?.saved || null,
-    keep(id, state, high = 0) {
-      const all = read();
-      if (high > (Number(all[id]?.best) || 0)) all[id] = {...all[id], best: high};
-      if (state) all[id] = {...all[id], saved: state};
-      else if (all[id]) delete all[id].saved;
+    played(id, {resume = false} = {}) {
+      const all = read(), meta = {...all[id], lastPlayed: Date.now()};
+      if (!resume) meta.plays = (Number(meta.plays) || 0) + 1;
+      all[id] = meta;
       write(all);
+    },
+    /** The game left off (its state), to go on with next time; null when there is none. */
+    saved: id => readSaved(id),
+    keep(id, state, high = 0) {
+      writeSaved(id, state);
+      const all = read();
+      const prev = all[id] || {};
+      let metaDirty = false;
+      const next = {...prev};
+      if (high > (Number(prev.best) || 0)) { next.best = high; metaDirty = true; }
+      const wantHas = state ? 1 : 0;
+      if (wantHas && !prev.has) { next.has = 1; metaDirty = true; }
+      else if (!wantHas && prev.has) { delete next.has; metaDirty = true; }
+      // Clear any legacy inline saved blob so the index stays tiny and fast.
+      if ('saved' in next) { delete next.saved; metaDirty = true; }
+      if (metaDirty) {
+        if (Object.keys(next).length) all[id] = next;
+        else delete all[id];
+        write(all);
+      }
     },
   };
 }
 
 const colorCache = new WeakMap();
-/** A colour of the theme (CSS variable on the phone), cached per theme/skin epoch so 60fps draw loops never force style recalcs. */
+const styleEpoch = new WeakMap();
+function rootStyleRev(doc) {
+  let rec = styleEpoch.get(doc);
+  if (rec) return rec;
+  rec = {v: 1, obs: null};
+  styleEpoch.set(doc, rec);
+  const root = doc?.documentElement, MO = doc?.defaultView?.MutationObserver;
+  if (root && MO) {
+    try {
+      const obs = new MO(() => { rec.v += 1; });
+      obs.observe(root, {attributes: true, attributeFilter: ['style']});
+      rec.obs = obs;
+    } catch { /* fallback below */ }
+  }
+  return rec;
+}
+/** A colour of the theme (CSS variable on the phone), cached per theme/skin + style-mutation epoch so 60fps draw loops never force style recalcs or cssText serializations. */
 export function color(el, name, fallback) {
   const doc = el?.ownerDocument, win = doc?.defaultView;
   if (!win) return fallback;
   const root = doc.documentElement;
-  const epoch = `${root?.dataset?.theme || ''}|${root?.dataset?.skin || ''}|${root?.style?.cssText || ''}`;
+  const rec = rootStyleRev(doc);
+  const styleKey = rec.obs ? rec.v : (root?.style?.cssText || '');
+  const epoch = `${root?.dataset?.theme || ''}|${root?.dataset?.skin || ''}|${styleKey}`;
   let bucket = colorCache.get(el);
   if (!bucket || bucket.epoch !== epoch) {
     bucket = {epoch, map: new Map()};
@@ -78,11 +153,11 @@ export function density(win) {
   const mobile = win.matchMedia?.('(pointer: coarse)')?.matches || win.navigator?.maxTouchPoints > 0;
   return Math.min(mobile ? 1.5 : 2, win.devicePixelRatio || 1);
 }
-export function canvas(doc, w, h) {
+export function canvas(doc, w, h, {alpha = true} = {}) {
   const c = doc.createElement('canvas'), ratio = density(doc.defaultView);
   c.width = Math.round(w * ratio); c.height = Math.round(h * ratio);
   c.style.width = w + 'px'; c.style.height = h + 'px';
-  const g = c.getContext('2d');
+  const g = alpha ? c.getContext('2d') : (c.getContext('2d', {alpha: false}) || c.getContext('2d'));
   g?.scale?.(c.width / w, c.height / h);
   return {canvas: c, g};
 }
@@ -165,3 +240,42 @@ export function loop(win, step) {
 export const rand = max => Math.floor(Math.random() * max);
 /** The list in a random order (a new list). */
 export function shuffle(list, random = rand) { const out = [...list]; for (let i = out.length - 1; i > 0; i--) { const j = random(i + 1); [out[i], out[j]] = [out[j], out[i]]; } return out; }
+/** Human-like irregular thinking pause (ms) for turn-based AI opponents: soft bell curve + occasional deeper-thought bump. */
+export function thinkDelay({fast = false, quick = false, hard = false, rand: r = Math.random} = {}) {
+  const u = (r() + r()) * 0.5;
+  if (quick) return Math.round(300 + u * 260);
+  const ponder = r() < 0.16 ? (fast ? 160 + r() * 220 : 240 + r() * 380) : 0;
+  if (fast) return Math.round((hard ? 420 : 340) + u * 480 + ponder);
+  return Math.round((hard ? 580 : 450) + u * 760 + ponder);
+}
+
+/** Local calendar date key YYYY-MM-DD for offline deterministic daily puzzles (no login/streak). */
+export function dailyKey(date = new Date()) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/** Deterministic Mulberry32 PRNG keyed by game tag + local date. Returns () => [0, 1). */
+export function dailyRng(tag, key = dailyKey()) {
+  const str = `${tag}|${key}`;
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  let a = (h || 1) >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Deterministic integer generator `(max) => 0..max-1` backed by `dailyRng`. */
+export function dailyInt(tag, key = dailyKey()) {
+  const r = dailyRng(tag, key);
+  return max => Math.floor(r() * max);
+}

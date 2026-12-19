@@ -13,6 +13,21 @@ export const GRAVITY = 760, JUMP_VEL = -278, HOLD_GRAVITY = 340, RELEASE_GRAVITY
 export const COYOTE_MS = 105, BUFFER_MS = 130;
 const FIXED_DT = 1 / 120;
 
+export function createRailBoss(stageIdx = 0) {
+  return {
+    active: true,
+    sx: W + 28,
+    y: 52,
+    targetY: 56,
+    shotsLeft: 3 + Math.min(2, Math.floor(stageIdx / 2)),
+    maxShots: 3 + Math.min(2, Math.floor(stageIdx / 2)),
+    state: 'enter', // 'enter' | 'aim' | 'cool'
+    timer: 0.75,
+    aimY: 112,
+    hitFlash: 0,
+  };
+}
+
 export const BIOMES = [
   {id: 'mine', name: '萤矿坑道', sky0: '#131026', sky1: '#231b42', far: '#2e2454', mid: '#3a2d66', rail: '#9ca8b8', wood: '#7a4b2a', accent: '#4ce8d2', baseSpeed: 138, speedMul: 1.0, length: 1750, crumbleRate: 0.34, barrierRate: 0.56},
   {id: 'ice', name: '滑溜冰窟', sky0: '#0e1d36', sky1: '#1a355c', far: '#254a7a', mid: '#33659e', rail: '#d0f0ff', wood: '#4c7ba6', accent: '#74c0fc', baseSpeed: 154, speedMul: 1.14, length: 1900, steepSlope: true, barrierRate: 0.56},
@@ -453,90 +468,75 @@ function drawPixelText(g, str, cx, cy, col) {
   }
 }
 
-function bakeMatrixSprite(doc, mat, palette, scale = 1) {
-  const h = mat.length * scale, w = (mat[0]?.length || 1) * scale;
-  const off = doc.createElement('canvas');
-  off.width = w; off.height = h;
-  const og = off.getContext?.('2d');
-  if (!og) return null;
+function drawMatrixOn(og, ox, oy, mat, palette, scale = 1) {
   for (let r = 0; r < mat.length; r++) {
     const row = mat[r];
     for (let c = 0; c < row.length; c++) {
       const col = palette[row[c]];
       if (!col) continue;
       og.fillStyle = col;
-      og.fillRect(c * scale, r * scale, scale, scale);
+      og.fillRect(ox + c * scale, oy + r * scale, scale, scale);
     }
   }
-  return off;
 }
 
+/** Packs every minecart sprite into one single 112x32 offscreen atlas canvas (1 GPU texture instead of 12 separate canvases). */
 function buildSprites(doc) {
-  const bakeCart = (mat, offsetY = 0) => {
-    const off = doc.createElement('canvas');
-    off.width = 16; off.height = 17;
-    const og = off.getContext?.('2d');
-    if (!og) return null;
-    const pilotPal = {g: '#2b8a3e', G: '#69db7c', '1': '#11111a', p: '#ff8787'};
-    const cartPal = {w: '#5c3419', W: '#b06d38', d: '#7d4923', k: '#2d3340', K: '#ced4da'};
-    for (let r = 0; r < SPRITE_PILOT.length; r++) {
-      for (let c = 0; c < SPRITE_PILOT[r].length; c++) {
-        const col = pilotPal[SPRITE_PILOT[r][c]];
-        if (col) { og.fillStyle = col; og.fillRect(3 + c, r + offsetY, 1, 1); }
-      }
-    }
-    for (let r = 0; r < mat.length; r++) {
-      for (let c = 0; c < mat[r].length; c++) {
-        const col = cartPal[mat[r][c]];
-        if (col) { og.fillStyle = col; og.fillRect(c, 9 + r + offsetY, 1, 1); }
-      }
-    }
-    return off;
+  const atlas = doc.createElement('canvas');
+  atlas.width = 112;
+  atlas.height = 32;
+  const og = atlas.getContext?.('2d');
+  if (!og) return null;
+  const pilotPal = {g: '#2b8a3e', G: '#69db7c', '1': '#11111a', p: '#ff8787'};
+  const cartPal = {w: '#5c3419', W: '#b06d38', d: '#7d4923', k: '#2d3340', K: '#ced4da'};
+  const paintCart = (ox, oy, mat) => {
+    drawMatrixOn(og, ox + 3, oy, SPRITE_PILOT, pilotPal, 1);
+    drawMatrixOn(og, ox, oy + 9, mat, cartPal, 1);
+    return {x: ox, y: oy, w: 16, h: 17};
   };
-  const bakeCoin = cw => {
-    const off = doc.createElement('canvas');
-    off.width = 8; off.height = 8;
-    const og = off.getContext?.('2d');
-    if (!og) return null;
-    const cx = 4;
+  const paintCoin = (ox, oy, cw) => {
+    const cx = ox + 4;
     og.fillStyle = '#e67700';
-    og.fillRect(cx - Math.floor(cw / 2) - 1, 0, cw + 2, 8);
+    og.fillRect(cx - Math.floor(cw / 2) - 1, oy, cw + 2, 8);
     og.fillStyle = '#ffd43b';
-    og.fillRect(cx - Math.floor(cw / 2), 1, cw, 6);
+    og.fillRect(cx - Math.floor(cw / 2), oy + 1, cw, 6);
     og.fillStyle = '#fff9db';
-    og.fillRect(cx - Math.floor(cw / 2), 2, Math.max(1, cw - 2), 2);
-    return off;
+    og.fillRect(cx - Math.floor(cw / 2), oy + 2, Math.max(1, cw - 2), 2);
+    return {x: ox, y: oy, w: 8, h: 8};
   };
-  const bakeRock = isIce => {
-    const off = doc.createElement('canvas');
-    off.width = 12; off.height = 13;
-    const og = off.getContext?.('2d');
-    if (!og) return null;
+  const paintRock = (ox, oy, isIce) => {
     if (isIce) {
       og.fillStyle = '#74c0fc';
-      og.fillRect(4, 0, 4, 13); og.fillRect(2, 4, 8, 9); og.fillRect(0, 8, 12, 5);
+      og.fillRect(ox + 4, oy, 4, 13); og.fillRect(ox + 2, oy + 4, 8, 9); og.fillRect(ox, oy + 8, 12, 5);
       og.fillStyle = '#e7f5ff';
-      og.fillRect(5, 2, 2, 8);
+      og.fillRect(ox + 5, oy + 2, 2, 8);
     } else {
       og.fillStyle = '#5c6675';
-      og.fillRect(1, 2, 10, 11); og.fillRect(3, 0, 6, 3);
+      og.fillRect(ox + 1, oy + 2, 10, 11); og.fillRect(ox + 3, oy, 6, 3);
       og.fillStyle = '#8d99ae';
-      og.fillRect(2, 2, 4, 4);
+      og.fillRect(ox + 2, oy + 2, 4, 4);
       og.fillStyle = '#ff6b6b';
-      og.fillRect(4, 5, 2, 2); og.fillRect(8, 8, 2, 2);
+      og.fillRect(ox + 4, oy + 5, 2, 2); og.fillRect(ox + 8, oy + 8, 2, 2);
     }
-    return off;
+    return {x: ox, y: oy, w: 12, h: 13};
   };
+  const cartA = paintCart(0, 0, SPRITE_CART_A);
+  const cartB = paintCart(18, 0, SPRITE_CART_B);
+  drawMatrixOn(og, 36, 0, SPRITE_FRUIT, {g: '#51cf66', y: '#f08c00', Y: '#ffe066'}, 2);
+  drawMatrixOn(og, 52, 0, SPRITE_GHOST, {p: '#ae3ec9', P: '#eebefa', '1': '#1a0924'}, 2);
+  drawMatrixOn(og, 70, 0, SPRITE_SHIELD, {c: '#0ca678', C: '#63e6be', w: '#ffffff'}, 2);
+  drawMatrixOn(og, 88, 0, SPRITE_MAGNET, {r: '#c92a2a', R: '#ff6b6b', b: '#1971c2', B: '#74c0fc'}, 2);
   return {
-    cartA: bakeCart(SPRITE_CART_A, 0),
-    cartB: bakeCart(SPRITE_CART_B, 0),
-    fruit: bakeMatrixSprite(doc, SPRITE_FRUIT, {g: '#51cf66', y: '#f08c00', Y: '#ffe066'}, 2),
-    ghost: bakeMatrixSprite(doc, SPRITE_GHOST, {p: '#ae3ec9', P: '#eebefa', '1': '#1a0924'}, 2),
-    shield: bakeMatrixSprite(doc, SPRITE_SHIELD, {c: '#0ca678', C: '#63e6be', w: '#ffffff'}, 2),
-    magnet: bakeMatrixSprite(doc, SPRITE_MAGNET, {r: '#c92a2a', R: '#ff6b6b', b: '#1971c2', B: '#74c0fc'}, 2),
-    coins: [bakeCoin(6), bakeCoin(4), bakeCoin(2), bakeCoin(4)],
-    rock: bakeRock(false),
-    iceSpike: bakeRock(true),
+    atlas,
+    cartA,
+    cartB,
+    fruit: {x: 36, y: 0, w: 14, h: 14},
+    ghost: {x: 52, y: 0, w: 16, h: 12},
+    shield: {x: 70, y: 0, w: 16, h: 12},
+    magnet: {x: 88, y: 0, w: 16, h: 10},
+    rock: paintRock(0, 18, false),
+    iceSpike: paintRock(14, 18, true),
+    coins: [paintCoin(28, 18, 6), paintCoin(38, 18, 4), paintCoin(48, 18, 2), paintCoin(58, 18, 4)],
   };
 }
 
@@ -553,8 +553,8 @@ export default {
   name: '星轨矿车',
   icon: 'star',
   art: '🚃',
-  accent: '#20c997',
-  accentLight: '#96f2d7',
+  accent: '#22c79d',
+  accentLight: '#dff9ff',
   note: '像素横屏矿车',
   live: true,
   how: '短按低跃 · 长按高跳',
@@ -624,7 +624,11 @@ export default {
     let magnetSec = 0;
     let invulnSec = 0;
     let shakeSec = 0;
+    let landSquash = 0;
+    let boss = null;
+    let bossTriggeredAt = -1;
     let lastPattern = '';
+    const reduced = api.lightMotion || (() => win.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
     let cart = {y: 120, vy: 0, onGround: true, coyote: 0, buffer: 0, holding: false, wheel: 0, seg: null};
     let segments = [];
     let tailSeg = null;
@@ -653,6 +657,7 @@ export default {
     }
 
     function spawnParticles(x, y, col, count = 5, spread = 76) {
+      if (reduced()) return;
       for (let i = 0; i < count && particles.length < 32; i++) {
         particles.push({
           x, y,
@@ -771,6 +776,8 @@ export default {
       hazards = [];
       particles = [];
       floats = [];
+      boss = null;
+      landSquash = 0;
       fruitCursorX = startX + 260;
       hazardTimer = 1.5;
       ensureWorld();
@@ -854,6 +861,7 @@ export default {
       tSec += dt;
       const dtMs = dt * 1000;
       if (shakeSec > 0) shakeSec = Math.max(0, shakeSec - dt);
+      if (landSquash > 0) landSquash = Math.max(0, landSquash - dt * 5.2);
       if (invulnSec > 0) invulnSec = Math.max(0, invulnSec - dt);
       if (shieldSec > 0) shieldSec = Math.max(0, shieldSec - dt);
       if (magnetSec > 0) magnetSec = Math.max(0, magnetSec - dt);
@@ -876,6 +884,58 @@ export default {
         const seg = segments[i];
         if (seg.crumble && seg.crumbleAt >= 0) {
           if (tSec - seg.crumbleAt > 0.26) seg.dropped = Math.min(90, seg.dropped + 220 * dt);
+        }
+      }
+
+      // Trigger & update Rail Boss Drone (near 72% of each stage or every 1500 units in endless)
+      const distInStage = camX - stageStartX;
+      const bossKey = mode === 'story' ? stageIdx : Math.floor(camX / 1500);
+      const shouldSpawnBoss = !boss && (
+        (mode === 'story' && distInStage >= b.length * 0.72 && bossTriggeredAt !== bossKey) ||
+        (mode === 'endless' && camX >= 1400 && bossTriggeredAt !== bossKey)
+      );
+      if (shouldSpawnBoss) {
+        bossTriggeredAt = bossKey;
+        boss = createRailBoss(stageIdx);
+        api.sound?.('bossWarn');
+      }
+      if (boss && boss.active) {
+        if (boss.hitFlash > 0) boss.hitFlash = Math.max(0, boss.hitFlash - dt);
+        const desiredY = Math.max(30, Math.min(96, cart.y - 24));
+        boss.y += (desiredY - boss.y) * Math.min(1, dt * 3.5);
+        boss.timer -= dt;
+        if (boss.state === 'enter') {
+          boss.sx += (W - 42 - boss.sx) * Math.min(1, dt * 4.5);
+          if (boss.timer <= 0) {
+            boss.state = 'aim';
+            boss.timer = 0.82;
+            boss.aimY = Math.max(46, Math.min(H - 32, cart.y + 4));
+            api.sound?.('tick', {pan: 0.55});
+          }
+        } else if (boss.state === 'aim') {
+          if (boss.timer <= 0) {
+            hazards.push({kind: 'bossOrb', x: camX + boss.sx - 10, y: boss.aimY, vx: -(speed * 0.62 + 74), vy: 0});
+            api.sound?.('shoot', {pan: 0.6});
+            boss.shotsLeft -= 1;
+            boss.state = 'cool';
+            boss.timer = 1.05;
+          }
+        } else if (boss.state === 'cool') {
+          if (boss.shotsLeft <= 0 && boss.timer <= 0.3) {
+            // Survived all boss volleys -> drone overloads & explodes for +150!
+            const bx = camX + boss.sx, by = boss.y;
+            coinScore += 150;
+            api.sound?.('bossDown', {pan: 0.4});
+            if (!reduced()) shakeSec = Math.max(shakeSec, 0.24);
+            spawnParticles(bx, by, '#ffd43b', 14, 110);
+            addFloat(bx - 16, by - 6, '+150', '#ffd43b');
+            boss = null;
+          } else if (boss.timer <= 0) {
+            boss.state = 'aim';
+            boss.timer = 0.82;
+            boss.aimY = Math.max(46, Math.min(H - 32, cart.y + 4));
+            api.sound?.('tick', {pan: 0.55});
+          }
         }
       }
 
@@ -964,8 +1024,10 @@ export default {
             cart.vy = 0;
             cart.onGround = true;
             cart.seg = hit.seg;
+            landSquash = 1;
             if (hit.seg.crumble && hit.seg.crumbleAt < 0) hit.seg.crumbleAt = tSec;
-            spawnParticles(worldX, hit.ry, '#ffd8a8', 3, 46);
+            spawnParticles(worldX, hit.ry, '#ffd8a8', 5, 58);
+            api.sound?.('step', {pan: -0.25});
             if (cart.buffer > 0) doJump();
           }
         }
@@ -1035,6 +1097,8 @@ export default {
         if (h.kind === 'orb') {
           h.vy += 175 * dt;
           h.y += h.vy * dt;
+        } else if (h.kind === 'bossOrb') {
+          // Straight laser plasma bolt from the rail boss drone
         } else {
           h.y = h.baseY + Math.sin(tSec * 4.5 + h.phase) * 14;
         }
@@ -1044,10 +1108,14 @@ export default {
             hazards.splice(i, 1);
             api.sound?.('brick');
             spawnParticles(h.x, h.y, '#ffe066', 7, 82);
-            coinScore += 25;
-            addFloat(h.x, h.y - 6, '+25', '#ffe066');
+            coinScore += h.kind === 'bossOrb' ? 50 : 25;
+            addFloat(h.x, h.y - 6, h.kind === 'bossOrb' ? '+50' : '+25', '#ffe066');
+            if (h.kind === 'bossOrb' && boss && boss.active) {
+              boss.hitFlash = 0.28;
+              boss.shotsLeft = Math.max(0, boss.shotsLeft - 1);
+            }
           } else {
-            respawnOrLose(h.kind === 'orb' ? '被暗河水弹击中！' : '撞上了幽灵火球！');
+            respawnOrLose(h.kind === 'bossOrb' ? '被守卫机等离子弹击中！' : h.kind === 'orb' ? '被暗河水弹击中！' : '撞上了幽灵火球！');
             return;
           }
         }
@@ -1169,45 +1237,54 @@ export default {
       if (phase === 'playing') draw();
     });
 
-    // One repeating strip per parallax layer. Paint at native pixel-art resolution.
+    // One single repeating parallax atlas (top half: far cavern, bottom half: mid pillars). Reused across biome switches!
     let cavern;
+    const parallaxCanvas = doc.createElement('canvas');
+    parallaxCanvas.width = W + 128;
+    parallaxCanvas.height = H * 2;
     function layers(b) {
       if (cavern?.biome === b) return cavern;
-      const far = doc.createElement('canvas'), mid = doc.createElement('canvas');
-      far.width = W + 128; mid.width = W + 96; far.height = mid.height = H;
-      const a = far.getContext('2d'), p = mid.getContext('2d');
-      a.fillStyle = b.sky0; a.fillRect(0, 0, far.width, H);
+      const a = parallaxCanvas.getContext?.('2d');
+      if (!a) return cavern = {sheet: parallaxCanvas, biome: b};
+      a.clearRect(0, 0, parallaxCanvas.width, parallaxCanvas.height);
+      a.fillStyle = b.sky0; a.fillRect(0, 0, W + 128, H);
       a.fillStyle = b.sky1;
       for (let j = 0; j < H; j += 6) {
         a.globalAlpha = Math.min(1, j / 105);
-        a.fillRect(0, j, far.width, 6);
+        a.fillRect(0, j, W + 128, 6);
       }
-      for (let x = 0; x < far.width; x += 64) {
+      a.globalAlpha = 1;
+      for (let x = 0; x < W + 128; x += 64) {
         a.fillStyle = b.far;
-        a.fillRect(x, 0, 26, 20); a.fillRect(x+6, 20, 14, 12); a.fillRect(x+10, 32, 6, 8);
-        a.fillRect(x+36, 0, 18, 14); a.fillRect(x+41, 14, 8, 8);
-        a.fillRect(x, H-36, 44, 36); a.fillRect(x+8, H-46, 28, 12);
+        a.fillRect(x, 0, 26, 20); a.fillRect(x + 6, 20, 14, 12); a.fillRect(x + 10, 32, 6, 8);
+        a.fillRect(x + 36, 0, 18, 14); a.fillRect(x + 41, 14, 8, 8);
+        a.fillRect(x, H - 36, 44, 36); a.fillRect(x + 8, H - 46, 28, 12);
         a.fillStyle = b.accent; a.globalAlpha = .42;
-        a.fillRect(x+11, 28, 2, 9); a.fillRect(x+44, 18, 2, 3);
+        a.fillRect(x + 11, 28, 2, 9); a.fillRect(x + 44, 18, 2, 3);
         a.globalAlpha = 1;
       }
-      for (let x = 12; x < mid.width; x += 96) {
-        p.fillStyle = b.mid; p.fillRect(x, 0, 8, H); p.fillRect(x-4,16,16,4);
-        p.fillRect(x+3, 20, 2, 26);
-        p.fillStyle = b.accent; p.globalAlpha = .18; p.fillRect(x-3,43,14,13);
-        p.globalAlpha = 1; p.fillRect(x+1,46,6,7); p.fillStyle = '#fff3cb'; p.fillRect(x+2,47,2,4);
+      for (let x = 12; x < W + 96; x += 96) {
+        a.fillStyle = b.mid; a.fillRect(x, H, 8, H); a.fillRect(x - 4, H + 16, 16, 4);
+        a.fillRect(x + 3, H + 20, 2, 26);
+        a.fillStyle = b.accent; a.globalAlpha = .18; a.fillRect(x - 3, H + 43, 14, 13);
+        a.globalAlpha = 1; a.fillRect(x + 1, H + 46, 6, 7); a.fillStyle = '#fff3cb'; a.fillRect(x + 2, H + 47, 2, 4);
       }
-      return cavern = {far, mid, biome: b};
+      return cavern = {sheet: parallaxCanvas, biome: b};
+    }
+
+    function drawSpr(spr, dx, dy) {
+      if (spr && sprites?.atlas) g.drawImage(sprites.atlas, spr.x, spr.y, spr.w, spr.h, dx, dy, spr.w, spr.h);
     }
 
     function draw() {
       if (!g) return;
       const b = currentBiome();
       g.save();
-      if (shakeSec > 0) g.translate(Math.round((Math.random() - 0.5) * 4), Math.round((Math.random() - 0.5) * 4));
+      if (shakeSec > 0 && !reduced()) g.translate(Math.round((Math.random() - 0.5) * 4), Math.round((Math.random() - 0.5) * 4));
 
-      const {far, mid} = layers(b);
-      g.drawImage(far, -(Math.floor(camX * .22) % 128), 0);
+      const {sheet} = layers(b);
+      const farOff = ((Math.floor(camX * .22) % 128) + 128) % 128;
+      g.drawImage(sheet, farOff, 0, W, H, 0, 0, W, H);
 
       // Ambient biome particles (stars / snow / embers)
       g.fillStyle = b.lava ? '#ffa94d' : b.id === 'ice' ? '#e7f5ff' : b.accent;
@@ -1234,7 +1311,8 @@ export default {
         g.fillRect(Math.round(wx) + 8, wy + 5, 3, 3);
       }
 
-      g.drawImage(mid, -(Math.floor(camX * .45) % 96), 0);
+      const midOff = ((Math.floor(camX * .45) % 96) + 96) % 96;
+      g.drawImage(sheet, midOff, H, W, H, 0, 0, W, H);
 
       // Lava pool
       if (b.lava) {
@@ -1327,8 +1405,7 @@ export default {
             const bar = seg.barriers[bi];
             const bx = Math.round(seg.x + bar.offset - camX);
             const by = Math.round(railYAt(seg, seg.x + bar.offset + 6, tSec) - bar.h);
-            const spr = sb.id === 'ice' ? sprites?.iceSpike : sprites?.rock;
-            if (spr) g.drawImage(spr, bx, by);
+            drawSpr(sb.id === 'ice' ? sprites?.iceSpike : sprites?.rock, bx, by);
           }
         }
         // Lava plume leaping out of gap (with surface bubble warning right before eruption)
@@ -1375,12 +1452,16 @@ export default {
         const h = hazards[i];
         const hx = Math.round(h.x - camX), hy = Math.round(h.y);
         if (hx < -16 || hx > W + 16) continue;
-        if (h.kind === 'orb') {
+        if (h.kind === 'bossOrb') {
+          g.fillStyle = '#ff4d6d'; g.fillRect(hx - 7, hy - 4, 14, 8);
+          g.fillStyle = '#ffd43b'; g.fillRect(hx - 5, hy - 2, 10, 4);
+          g.fillStyle = '#ffffff'; g.fillRect(hx - 3, hy - 1, 6, 2);
+        } else if (h.kind === 'orb') {
           g.fillStyle = '#ff6b6b'; g.fillRect(hx - 6, hy - 6, 12, 12);
           g.fillStyle = '#ffa8a8'; g.fillRect(hx - 4, hy - 4, 8, 8);
           g.fillStyle = '#fff5f5'; g.fillRect(hx - 3, hy - 3, 3, 2);
         } else if (sprites?.ghost) {
-          g.drawImage(sprites.ghost, hx - 8, hy - 6);
+          drawSpr(sprites.ghost, hx - 8, hy - 6);
         }
       }
 
@@ -1390,7 +1471,7 @@ export default {
         const coin = coins[i];
         const cx = Math.round(coin.x - camX), cy = Math.round(coin.y);
         if (cx < -10 || cx > W + 10) continue;
-        if (coinSpr) g.drawImage(coinSpr, cx - 4, cy - 4);
+        drawSpr(coinSpr, cx - 4, cy - 4);
       }
 
       // Powerups (Shield / Magnet)
@@ -1398,8 +1479,7 @@ export default {
         const pw = powerups[i];
         const px = Math.round(pw.x - camX) - 7, py = Math.round(pw.y + Math.sin(tSec * 6 + pw.x) * 2) - 6;
         if (px < -16 || px > W + 16) continue;
-        const spr = pw.kind === 'shield' ? sprites?.shield : sprites?.magnet;
-        if (spr) g.drawImage(spr, px, py);
+        drawSpr(pw.kind === 'shield' ? sprites?.shield : sprites?.magnet, px, py);
       }
 
       // Star Fruits
@@ -1407,20 +1487,63 @@ export default {
         const fr = fruits[i];
         const fx = Math.round(fr.x - camX) - 7, fy = Math.round(fr.y + Math.sin(tSec * 5 + fr.x) * 2) - 7;
         if (fx < -16 || fx > W + 16) continue;
-        if (sprites?.fruit) g.drawImage(sprites.fruit, fx, fy);
+        drawSpr(sprites?.fruit, fx, fy);
+      }
+
+      // Rail Boss Drone (pure pixel-art rects, zero fillText!)
+      if (boss && boss.active) {
+        const bx = Math.round(boss.sx), by = Math.round(boss.y + Math.sin(tSec * 7) * 3);
+        // Telegraph aim beam during 'aim'
+        if (boss.state === 'aim') {
+          const blink = Math.floor(tSec * 22) % 2 === 0;
+          g.fillStyle = blink ? 'rgba(255,77,109,0.58)' : 'rgba(255,212,59,0.28)';
+          g.fillRect(0, Math.round(boss.aimY) - 1, bx - 10, 2);
+          g.fillStyle = '#ff4d6d';
+          g.fillRect(CART_X - 4, Math.round(boss.aimY) - 4, 8, 2);
+          g.fillRect(CART_X - 4, Math.round(boss.aimY) + 2, 8, 2);
+        }
+        // Drone hull
+        g.fillStyle = boss.hitFlash > 0 ? '#ffffff' : '#3b2458';
+        g.fillRect(bx - 12, by - 9, 24, 16);
+        g.fillStyle = boss.hitFlash > 0 ? '#fff3bf' : '#7048e8';
+        g.fillRect(bx - 10, by - 7, 20, 12);
+        g.fillStyle = '#ff4d6d';
+        g.fillRect(bx - 8, by - 3, 6, 5);
+        g.fillStyle = '#ffd43b';
+        g.fillRect(bx - 6, by - 2, 2, 2);
+        // Thruster flame
+        g.fillStyle = (Math.floor(tSec * 18) % 2) ? '#ff922b' : '#ffe066';
+        g.fillRect(bx - 5, by + 7, 10, 3);
+        // Remaining volley pips above drone
+        for (let p = 0; p < boss.maxShots; p++) {
+          g.fillStyle = p < boss.shotsLeft ? '#ff6b6b' : '#2c223d';
+          g.fillRect(bx - 10 + p * 6, by - 14, 4, 3);
+        }
       }
 
       // Pilot + Minecart (1 drawImage instead of 140+ fillRects!)
       if (invulnSec <= 0 || Math.floor(tSec * 16) % 2 === 0) {
         const cx = CART_X - 8, cy = Math.round(cart.y);
         const hopBob = cart.onGround ? (Math.floor(cart.wheel) % 2) : 0;
+        const sqY = landSquash > 0.15 && !reduced() ? 2 : 0;
         if (shieldSec > 0 || magnetSec > 0) {
           g.strokeStyle = shieldSec > 0 ? (Math.floor(tSec * 12) % 2 ? '#ffe066' : '#63e6be') : '#74c0fc';
           g.lineWidth = 1.5;
           g.strokeRect(cx - 4, cy - 10, 24, 24);
         }
-        const cartSpr = (Math.floor(cart.wheel) % 2 === 0) ? sprites?.cartA : sprites?.cartB;
-        if (cartSpr) g.drawImage(cartSpr, cx, cy - 8 + hopBob);
+        drawSpr((Math.floor(cart.wheel) % 2 === 0) ? sprites?.cartA : sprites?.cartB, cx, cy - 8 + hopBob + sqY);
+      }
+
+      // Fast foreground parallax silhouette arches for depth (skipped in lightMotion)
+      if (!reduced()) {
+        const fgSpan = 192;
+        const fgOff = ((Math.floor(camX * 1.48) % fgSpan) + fgSpan) % fgSpan;
+        g.fillStyle = 'rgba(7,5,16,0.34)';
+        for (let fx = -fgOff; fx < W + fgSpan; fx += fgSpan) {
+          g.fillRect(fx, 0, 14, 24);
+          g.fillRect(fx - 4, 0, 22, 8);
+          g.fillRect(fx + 2, H - 14, 10, 14);
+        }
       }
 
       // Particles
@@ -1443,13 +1566,31 @@ export default {
       g.restore();
     }
 
+    function syncLandscapeBounds() {
+      if (!landscape) {
+        stageEl.style.removeProperty('--mc-sw');
+        stageEl.style.removeProperty('--mc-sh');
+        return;
+      }
+      const box = stageEl.closest?.('.screen');
+      const sw = box?.clientWidth || win.innerWidth || 0;
+      const sh = box?.clientHeight || win.innerHeight || 0;
+      if (sw > 0 && sh > 0) {
+        stageEl.style.setProperty('--mc-sw', `${Math.round(sw)}px`);
+        stageEl.style.setProperty('--mc-sh', `${Math.round(sh)}px`);
+      }
+    }
+
     function setLandscape(on) {
       landscape = !!on;
+      syncLandscapeBounds();
       stageEl.classList.toggle('mc-landscape', landscape);
       orientBtn.setAttribute('aria-pressed', String(landscape));
       orientBtn.querySelector('span').textContent = landscape ? '退出横屏' : '横屏掌机';
       if (phase !== 'playing') renderOverlay();
     }
+    const onResize = () => { if (landscape) syncLandscapeBounds(); };
+    win.addEventListener?.('resize', onResize);
 
     function prepare({autoStart = false} = {}) {
       tick.stop();
@@ -1471,6 +1612,9 @@ export default {
       magnetSec = 0;
       invulnSec = 0;
       shakeSec = 0;
+      landSquash = 0;
+      boss = null;
+      bossTriggeredAt = -1;
       hudAccum = 0;
       hudCache.score = -1;
       buildFreshStageFrom(0);
@@ -1546,6 +1690,7 @@ export default {
 
     return {
       restart,
+      setReduced(on) { if (on) { shakeSec = 0; particles.length = 0; } },
       back() {
         if (!landscape) return false;
         setLandscape(false);
@@ -1577,6 +1722,7 @@ export default {
       },
       dispose() {
         tick.stop();
+        win.removeEventListener?.('resize', onResize);
         setLandscape(false);
         wrap.remove();
       },

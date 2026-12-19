@@ -280,26 +280,20 @@ export function rolesApp(ctx) {
     const saved = api.getState().routes.findIndex(x => x.id === r.id), pending = api.pendingRole() === r.name && !!r.name;
     const voiced = !!r.voice, model = r.model || c.model;
     const mimo = r.engine !== 'mimo' ? '' : /voicedesign$/.test(model) ? 'design' : /voiceclone$/.test(model) ? 'clone' : 'preset';
-    const hasLook = Boolean(r.appearance?.trim()), hasRef = Boolean(r.ref);
     v.draw(heading(r.id ? '角色配音' : '新增角色', '', 'Voice Route')
       + (pending ? `<div class="banner">${icon('alert')}<span>播放停在「${esc(r.name)}」这里，选好音色后可以继续。</span></div>` : '')
       + (r.autoVoice && voiced ? `<div class="banner auto-banner">${icon('wave')}<span>这个音色是自动挑的${r.autoReason ? `（${esc(r.autoReason)}）` : ''}。不满意可以从列表换一个，或者${api.autoPickVoice ? '' : '在酒馆里打开小手机后'}「重新挑」。</span>${api.autoPickVoice && r.id ? btn('repick-voice', '重新挑', 'chip-button') : ''}</div>` : '')
       + `<div class="id-card${voiced ? '' : ' none'}" data-engine="${r.engine}">
           <div class="id-top"><span>VOICE ID CARD</span>${plate(saved >= 0 ? number(saved) : 'NEW')}</div>
-          <div class="id-main"><span class="id-photo">${halo()}${avatar(r.name || '新', voiced ? r.engine : 'none', 76, r.ownKey || r.name || '新')}</span>
+          <div class="id-main"><span class="id-photo">${halo()}<span data-role-avatar-slot>${avatar(r.name || '新', voiced ? r.engine : 'none', 76, r.ownKey || r.name || '新')}</span></span>
             <div style="min-width:0;flex:1"><div class="id-name" data-id-name>${esc(r.name || '新角色')}</div>
             <div class="id-fields"><span>ENGINE</span><span>${engines[r.engine]}</span><span>VOICE</span><span data-id-voice>${esc(voiced ? voiceLabel(r.voice) : '未选择')}</span><span>LANG</span><span>${esc(r.language ? languageName(r.language) : '跟随默认')}</span></div></div></div>
           <div class="barcode">${barcode((r.name || '') + r.engine + (r.voice || ''))}</div><span class="id-stamp">${voiced ? '已配音' : '待配音'}</span>
         </div>
-        <div class="role-link-strip">
-          <div class="role-link-meta">
-            <span class="role-link-pill" data-ready="${hasLook}"><i></i>${hasLook ? '外貌已写' : '未写外貌'}</span>
-            <span class="role-link-pill" data-ready="${hasRef}"><i></i>${hasRef ? '有参考图' : '无参考图'}</span>
-          </div>
-          <div class="role-link-jumps">
-            <button type="button" class="role-jump-btn" data-action="jump-vn">${icon('image')}<span>立绘</span></button>
-            <button type="button" class="role-jump-btn" data-action="jump-wardrobe">${icon('layers')}<span>衣柜</span></button>
-          </div>
+        <div class="role-quick-bar" role="group" aria-label="角色形象与关联">
+          <button type="button" class="role-quick-btn" data-action="role-avatar">${icon('person')}<span>换头像</span></button>
+          <button type="button" class="role-quick-btn" data-action="jump-vn">${icon('image')}<span>立绘</span></button>
+          <button type="button" class="role-quick-btn" data-action="jump-wardrobe">${icon('layers')}<span>衣柜</span></button>
         </div>
         <div class="group pad">${field('角色名称', input('name', r.name, 'text', 'placeholder="与台词里的说话者一致"'))}
           ${field('别名', input('aliases', Array.isArray(r.aliases) ? r.aliases.join('、') : r.aliases || '', 'text', 'placeholder="正文里的其他叫法，用逗号隔开"'), '正文里有时写全名、有时只写名或姓，比如「夏尔」和「夏尔·凡多姆海恩」：把其他叫法填在这里，都用这个角色的音色，不会再多出一个角色。全名里带「·」的会自动认出来。')}
@@ -349,7 +343,7 @@ export function rolesApp(ctx) {
           ${refField(r)}</div></details>
         <div class="savebar" data-engine="${r.engine}"><span class="save-state" data-save-state>草稿</span>${btn('audition', icon('play', true) + '试听', 'secondary')}${btn('save-role', '保存', 'primary')}</div>
         ${pending ? `<div class="actions" data-engine="${r.engine}">${btn('continue-role', '保存并继续朗读', 'primary')}</div>` : ''}
-        ${r.id ? `<div class="actions">${btn('delete-role', icon('trash') + '删除角色配音', 'text-button danger-text')}</div>` : ''}`);
+        ${r.id ? `<div class="actions">${(() => { const sp = space(); const boundHere = !!(sp.key && Array.isArray(r.cards) && r.cards.some(k => k === sp.key || String(k).startsWith(sp.key + '#'))); return boundHere && api.untagRoleCard ? btn('untag-role-card', icon('close') + '从当前卡移出', 'text-button') : ''; })()}${btn('delete-role', icon('trash') + '删除角色配音', 'text-button danger-text')}</div>` : ''}`);
     lockSliders(v.root, ctx.win);
   }
 
@@ -670,7 +664,7 @@ export function rolesApp(ctx) {
         <div class="group role-extract-group">${bookRows}</div>
         <div class="group role-extract-group">
           ${sourceRow('groups', '顺便推荐相关群聊', '按人际关系一起生成普通群、旁观群和氛围大群，预览勾选后再建', true, false)}
-          ${sourceRow('appearance', '顺便提取英文外貌 tag', '仅在原文有明确外貌描述时生成，便于正文与绘图使用', false, false)}
+          ${sourceRow('appearance', '提取详细外貌 tag', '按性别、年龄、肤色、发色发型、瞳色、五官体型与固定标记完整生成；之前提取过的角色也可勾选补全或更新外貌', true, false)}
         </div>
         ${errorMsg ? `<p class="error-copy" role="alert">${esc(errorMsg)}</p>` : ''}
         <p class="hint">${hasAny ? '会调用 1 次当前文字模型，提取完成后可先预览勾选，再决定导入哪些角色和群聊。' : '当前没有可读取的角色卡、人设或世界书内容。'}</p>
@@ -678,26 +672,34 @@ export function rolesApp(ctx) {
       </div>`;
     }
 
+    const canUpdateAppearance = r => !!(r?.exists && r.appearance);
+    const needsAppearanceFill = r => canUpdateAppearance(r) && !String(r.existingAppearance || '').trim();
+
+    function formatCommitLabel(newRoles, updatedRoles, groups) {
+      const parts = [];
+      if (newRoles > 0) parts.push(`导入 ${newRoles} 个角色`);
+      if (updatedRoles > 0) parts.push(`补全 ${updatedRoles} 个外貌`);
+      if (groups > 0) parts.push(`建 ${groups} 个群`);
+      return parts.length ? parts.join('，') : '请先勾选角色或群聊';
+    }
+
     function updateImportButton() {
-      const roleCount = [...d.body.querySelectorAll('[data-extract-pick]:checked')].length;
+      const pickedIndices = [...d.body.querySelectorAll('[data-extract-pick]:checked')].map(x => Number(x.dataset.extractPick)).filter(Number.isInteger);
+      const newCount = pickedIndices.filter(i => candidates[i] && !candidates[i].exists).length;
+      const updateCount = pickedIndices.filter(i => candidates[i] && canUpdateAppearance(candidates[i])).length;
       const groupCount = [...d.body.querySelectorAll('[data-extract-group]:checked')].length;
       const b = d.body.querySelector('[data-action=commit-extract]');
       if (!b) return;
-      b.disabled = roleCount === 0 && groupCount === 0;
-      const label = roleCount && groupCount
-        ? `导入 ${roleCount} 个角色并建 ${groupCount} 个群`
-        : roleCount
-          ? `导入选中的角色（${roleCount}）`
-          : groupCount
-            ? `创建选中的群聊（${groupCount}）`
-            : '请先勾选角色或群聊';
-      b.innerHTML = `${icon('check')}${label}`;
+      b.disabled = newCount === 0 && updateCount === 0 && groupCount === 0;
+      b.innerHTML = `${icon('check')}${formatCommitLabel(newCount, updateCount, groupCount)}`;
     }
 
     function renderCandidates() {
       if (!d.live) return;
       d.body.scrollTop = 0;
       const freshCount = candidates.filter(r => !r.exists).length;
+      const updatableCount = candidates.filter(canUpdateAppearance).length;
+      const defaultUpdateCount = candidates.filter(needsAppearanceFill).length;
       const existCount = candidates.length - freshCount;
       const freshGroupCount = groupCandidates.filter(g => !g.exists).length;
       if (!candidates.length && !groupCandidates.length) {
@@ -707,20 +709,29 @@ export function rolesApp(ctx) {
         </div>`;
         return;
       }
-      const rows = candidates.map((r, i) => `<label class="role-extract-item${r.exists ? ' is-existing' : ''}">
-        <input type="checkbox" data-extract-pick="${i}"${r.exists ? ' disabled' : ' checked'}>
+      const rows = candidates.map((r, i) => {
+        const updatable = canUpdateAppearance(r);
+        const autoChecked = !r.exists || needsAppearanceFill(r);
+        const disabled = r.exists && !updatable;
+        const badge = !r.exists ? ''
+          : needsAppearanceFill(r) ? '<span class="auto-chip">已有 · 补全外貌</span>'
+          : updatable ? '<span class="auto-chip">已有 · 可更新外貌</span>'
+          : `<span class="chip">已有${r.existingName && r.existingName !== r.name ? ` · ${esc(r.existingName)}` : ''}</span>`;
+        return `<label class="role-extract-item${disabled ? ' is-existing' : ''}">
+        <input type="checkbox" data-extract-pick="${i}"${disabled ? ' disabled' : autoChecked ? ' checked' : ''}>
         <span class="role-extract-main">
           <span class="role-extract-head">
             <strong>${esc(r.name)}</strong>
             ${r.relation ? `<span class="auto-chip">${esc(r.relation)}</span>` : ''}
             ${r.gender ? `<span class="auto-chip">${esc(r.gender)}</span>` : ''}
-            ${r.exists ? `<span class="chip">已有${r.existingName && r.existingName !== r.name ? ` · ${esc(r.existingName)}` : ''}</span>` : ''}
+            ${badge}
           </span>
           ${r.aliases?.length ? `<small class="role-extract-sub">别名：${esc(r.aliases.join('、'))}</small>` : ''}
           ${r.persona ? `<span class="role-extract-desc">${esc(r.persona)}</span>` : ''}
           ${r.appearance ? `<small class="role-extract-look mono">外貌：${esc(r.appearance)}</small>` : ''}
         </span>
-      </label>`).join('');
+      </label>`;
+      }).join('');
       const groupRows = groupCandidates.map((g, i) => `<label class="role-extract-item${g.exists ? ' is-existing' : ''}">
         <input type="checkbox" data-extract-group="${i}"${g.exists ? ' disabled' : ' checked'}>
         <span class="role-extract-main">
@@ -735,17 +746,14 @@ export function rolesApp(ctx) {
           ${g.reason ? `<small class="role-extract-sub">${esc(g.reason)}</small>` : ''}
         </span>
       </label>`).join('');
-      const initialLabel = freshCount && freshGroupCount
-        ? `导入 ${freshCount} 个角色并建 ${freshGroupCount} 个群`
-        : freshCount
-          ? `导入选中的角色（${freshCount}）`
-          : freshGroupCount
-            ? `创建选中的群聊（${freshGroupCount}）`
-            : '请先勾选角色或群聊';
+      const initialLabel = formatCommitLabel(freshCount, defaultUpdateCount, freshGroupCount);
+      const summaryParts = [`人物 ${candidates.length} 位`, `${freshCount} 位可导入`];
+      if (updatableCount > 0) summaryParts.push(`${updatableCount} 位可补外貌`);
+      else if (existCount > 0) summaryParts.push(`${existCount} 位已有`);
       d.body.innerHTML = `<div class="role-extract-wrap">
         ${candidates.length ? `<div class="role-extract-bar">
-          <span class="role-extract-summary">人物 ${candidates.length} 位 · ${freshCount} 位可导入${existCount ? ` · ${existCount} 位已有` : ''}</span>
-          <span class="role-extract-links">${btn('extract-all', '全选新角色', 'text-button')}${btn('extract-none', '全不选', 'text-button')}</span>
+          <span class="role-extract-summary">${summaryParts.join(' · ')}</span>
+          <span class="role-extract-links">${btn('extract-all', updatableCount ? '全选' : '全选新角色', 'text-button')}${btn('extract-none', '全不选', 'text-button')}</span>
         </div>` : ''}
         ${extractStats?.truncated ? '<p class="hint">资料较长，已按上限截取主要内容参与提取；若遗漏某本世界书，可单独勾选该书再提取一次。</p>' : ''}
         ${candidates.length ? `<div class="group role-extract-list">${rows}</div>` : ''}
@@ -756,7 +764,7 @@ export function rolesApp(ctx) {
         <div class="group role-extract-list role-extract-groups-list">${groupRows}</div>` : ''}
         <div class="actions">
           ${btn('back-extract', '重选来源', 'secondary')}
-          ${btn('commit-extract', `${icon('check')}${initialLabel}`, 'primary', freshCount === 0 && freshGroupCount === 0 ? 'disabled' : '')}
+          ${btn('commit-extract', `${icon('check')}${initialLabel}`, 'primary', freshCount === 0 && defaultUpdateCount === 0 && freshGroupCount === 0 ? 'disabled' : '')}
         </div>
       </div>`;
     }
@@ -826,10 +834,26 @@ export function rolesApp(ctx) {
             if (idx >= 0) selectedRoleIndices.add(idx);
           }
         }
-        let added = 0, skipped = 0, groupsMade = 0, groupsSkipped = 0;
+        let added = 0, updated = 0, skipped = 0, groupsMade = 0, groupsSkipped = 0;
+        const routesNow = (api.readState?.() || api.getState()).routes || [];
         for (const idx of selectedRoleIndices) {
           const r = candidates[idx];
-          if (!r || r.exists) { skipped++; continue; }
+          if (!r) { skipped++; continue; }
+          if (r.exists) {
+            if (!r.appearance) { skipped++; continue; }
+            const existing = (r.existingId && routesNow.find(x => x.id === r.existingId))
+              || routesNow.find(x => x.name === (r.existingName || r.name));
+            if (!existing) { skipped++; continue; }
+            try {
+              const next = structuredClone(existing);
+              next.appearance = r.appearance;
+              syncActiveAppearancePreset(next);
+              api.saveRoute(next);
+              if (drafts.has(next.id)) drafts.set(next.id, structuredClone(next));
+              updated++;
+            } catch { skipped++; }
+            continue;
+          }
           try {
             api.saveRoute({
               name: r.name,
@@ -861,12 +885,13 @@ export function rolesApp(ctx) {
         if (!v.disposed && !current) { listDrawn = ''; renderList(); }
         const parts = [];
         if (added > 0) parts.push(`已导入 ${added} 个角色`);
+        if (updated > 0) parts.push(`补全 ${updated} 个角色外貌`);
         if (groupsMade > 0) parts.push(`创建 ${groupsMade} 个群聊`);
         if (parts.length) {
           const extra = skipped || groupsSkipped ? `（跳过 ${skipped + groupsSkipped} 项）` : '';
           ctx.notify(`${parts.join('，')}${extra}`, groupsMade > 0 ? {tap: () => ctx.open?.('chat')} : undefined);
         } else {
-          ctx.notify('没有新增角色或群聊（所选项可能已存在）');
+          ctx.notify('没有新增或更新的角色与群聊');
         }
       }
     });
@@ -892,6 +917,41 @@ export function rolesApp(ctx) {
   let listScroll = 0;
   v.back = () => { if (!current) return false; current = null; render(); v.root.scrollTop = listScroll; showPlaying(); return true; };
   v.refresh = () => { if (!current) { render(); showPlaying(); } };
+  v.onAvatars = () => {
+    if (!current) { listDrawn = ''; render(); showPlaying(); return; }
+    const slot = v.root.querySelector('[data-role-avatar-slot]');
+    if (slot) slot.innerHTML = avatar(current.name || '新', current.voice ? current.engine : 'none', 76, current.ownKey || current.name || '新');
+  };
+
+  async function pickRoleAvatar() {
+    if (!current) return;
+    const target = current;
+    const name = String(target.name || '').trim();
+    const store = target.ownKey || name;
+    if (!store) { ctx.notify('先填角色名称，再换头像', {error: true}); return; }
+    const cur = api.getState().chat?.avatars?.[store];
+    const {pickReplacement} = await import('./replacement-album.js');
+    const selected = await pickReplacement(ctx, api, {
+      title: `${name || '角色'}的头像`,
+      accept: 'image/*',
+      selected: cur?.kind === 'photo' ? cur.photoId : '',
+      selectedBuiltin: cur?.kind === 'builtin' ? cur.avatarId : '',
+      builtinAvatars: true,
+      actions: [{value: 'tavern', label: '用酒馆的头像'}, {value: 'text', label: '只显示文字'}],
+    });
+    if (!selected || v.disposed || current !== target) return;
+    let value;
+    if (typeof selected === 'string') value = {kind: 'photo', photoId: selected};
+    else if (selected.builtinId) value = {kind: 'builtin', avatarId: selected.builtinId};
+    else if (selected.action) value = selected.action === 'text' ? {kind: 'text'} : null;
+    else {
+      if (selected.type && !/^image\//.test(selected.type)) { ctx.notify('请选择图片文件', {error: true}); return; }
+      const photo = await api.addPhoto({name: selected.name || `${name}-头像.png`, blob: selected});
+      value = {kind: 'photo', photoId: photo.id};
+    }
+    api.saveChatOptions?.({avatars: {[store]: value}});
+    ctx.notify('头像已换好');
+  }
 
   v.on('input', '[data-role-search]', el => { query = el.value; swipe?.done(); paintRows(); });
   const dispose = v.dispose;
@@ -994,6 +1054,9 @@ export function rolesApp(ctx) {
         changed();
         break;
       }
+      case 'role-avatar':
+        await pickRoleAvatar();
+        break;
       case 'jump-vn':
         ctx.open('vn', undefined, null, {returnTo: {app: 'roles', roleId: current?.id, label: '角色'}});
         break;
@@ -1095,6 +1158,17 @@ export function rolesApp(ctx) {
         api.audition(current, draft.text.trim() || draft.emotion.trim() ? {text: draft.text, emotion: draft.emotion} : undefined);
         break;
       }
+      case 'untag-role-card':
+        if (current?.id && await ctx.confirm(`把「${current.name}」从当前卡移出？`, '仅移出当前卡片的出图和联动名单，角色配音与外貌资料本身会保留。')) {
+          const updated = api.untagRoleCard?.(current.id);
+          if (updated) {
+            current = updated;
+            drafts.delete(current.id);
+            render();
+            ctx.notify(`已将「${current.name}」移出当前卡名单`);
+          }
+        }
+        break;
       case 'delete-role':
         if (await ctx.confirm('删除角色配音？', '其他角色的音色和预设会保留。')) {
           api.deleteRoute(current.id);

@@ -105,7 +105,7 @@ export const DEFAULT_DRAW_ENTRIES = Object.freeze([
   ].join('\n')},
   {id: 'identity', title: '作品角色与新角色', text: [
     '明确来自已有动画、游戏、小说的角色，tag 第一个写模型认得的英文识别 tag，格式「角色名 (作品名)」，比如 hatsune miku (vocaloid)；括号不转义，作品名不缩写。拿不准是哪部作品就当原创角色，不写。',
-    '名单里没有、但有名字的新角色第一次入画时，在这个出图块里加一行「新外貌」：名字｜固定外貌 tag。只写不会随场景变的特征：1girl 或 1boy、发型发色、瞳色、体型、显眼的特征，作品角色把识别 tag 放最前；不写衣服、表情、动作。名字照正文原文，中文名不要翻译或改成拼音。'
+    '名单里没有、但有名字的新角色第一次入画时，在这个出图块里加一行「新外貌」：名字｜固定外貌 tag。按顺序尽量写全不会随场景变的特征：1girl 或 1boy、具体年龄与年龄段（如 19yo, teenage / young woman / mature female）、肤色、发色发长发型与刘海、瞳色与眼型、脸型气质、体型身高与身材特征、显眼固定标记（泪痣、疤痕、眼镜、兽耳等）；作品角色把识别 tag 放最前；不要写人种或国籍词，也不写衣服、表情、动作。名字照正文原文，中文名不要翻译或改成拼音。'
   ].join('\n')},
   {id: 'size', title: '画幅', text: '「画幅」写 竖、横、方 之一：单人、站姿、特写、贴得很近的两个人用竖；多人铺开、远景、全景用横。先想好镜头再定画幅，拿不准用竖。'}
 ]);
@@ -364,7 +364,7 @@ export function defaultDraw() {
   return {enabled: false, auto: true, guard: true, fold: false, mode: 'separate', strip: true, engine: 'nai', gpt: defaultGpt(), comfy: defaultComfy(),
     connections: {nai: normalizeImageConnections('nai'), gpt: normalizeImageConnections('gpt')},
     queue: {gap: 3, retries: 4, cloud: {enabled: false, kind: 'room', url: '', room: ''}}, relay: {url: '', assumeOpus: false}, vibe: defaultVibe(), params: defaultDrawParams(),
-    chunks: [], chunkGroups: [], storyNaiRef: false, selectionDraw: true, stream: false, autoDownload: false, locks: [], grid: normalizeGrid(), positionGrid: normalizePositionGrid(), maskLook: normalizeMaskLook(), styles: [structuredClone(DEFAULT_STYLE)], styleGroups: [], activeStyle: 'default', presets: [structuredClone(DEFAULT_PRESET)], activePreset: 'default'};
+    chunks: [], chunkGroups: [], storyNaiRef: false, selectionDraw: true, compatGallery: false, stream: false, autoDownload: false, locks: [], grid: normalizeGrid(), positionGrid: normalizePositionGrid(), maskLook: normalizeMaskLook(), styles: [structuredClone(DEFAULT_STYLE)], styleGroups: [], activeStyle: 'default', presets: [structuredClone(DEFAULT_PRESET)], activePreset: 'default'};
 }
 
 /** 画风 groups made tidy, in place. */
@@ -430,6 +430,7 @@ export function normalizeDraw(value) {
   d.enabled = !!d.enabled;
   d.auto = d.auto !== false;
   d.selectionDraw = d.selectionDraw !== false;
+  d.compatGallery = d.compatGallery === true;
   d.storyNaiRef = d.storyNaiRef === true;
   d.guard = d.guard !== false;
   d.fold = !!d.fold;
@@ -545,14 +546,20 @@ export function castList(settings, only = null) {
  * now. Every registered role across all cards made a long list to pick from. null (everyone) when there is no card
  * and nobody speaks. space: the card open now ({key, members}); speakers: names from the recent story.
  */
-export function drawCast(settings, space, speakers = []) {
+export function drawCast(settings, space, speakers = [], {strict = false} = {}) {
   const names = new Set((speakers || []).map(n => String(n).trim()).filter(Boolean));
+  if (space?.pending) return strict ? [...names] : null;
   if (space?.key) {
     for (const n of space.members || []) names.add(String(n));
-    for (const r of settings.routes || []) if (Array.isArray(r.cards) && r.cards.includes(space.key)) names.add(r.name);
+    for (const r of settings.routes || []) {
+      if (Array.isArray(r.cards) && (r.cards.includes(space.key) || (!!space.first && space.card && r.cards.includes(space.card)))) {
+        names.add(r.name);
+      }
+    }
   }
-  return names.size || space?.key ? [...names] : null;
+  return names.size || space?.key || strict ? [...names] : null;
 }
+const CAST_NO_CAMEO = '以上角色名单仅用于给本段正文已自然出场的角色核对外貌与性别，严禁把未在本卡或当前剧情出场的名单角色凭空拉进正文或群聊客串。';
 function ruleText(settings, p, format, contract, only = null) {
   const count = countOf(p), list = castList(settings, only);
   const fill = t => t.replaceAll('{{出图格式}}', format).replaceAll('{{角色列表}}', list).replaceAll('{{出图数量}}', String(count));
@@ -560,7 +567,8 @@ function ruleText(settings, p, format, contract, only = null) {
   const budget = budgetText(settings, only);
   const gpt = engine === 'gpt' ? '把场景、画风和外貌写成可独立生图的描述。不要写「按参考图」「见附图」「照着图 1」等指令。实际参考图由插件在出图时附上。' : '';
   const appearance = storyAppearanceRule(settings.routes, only);
-  return {entries, fill, tail: [fill(contract(count, settings.promptRules)), budget, gpt, appearance].filter(Boolean).join('\n\n')};
+  const noCameo = Array.isArray(only) && !list.startsWith('（') ? CAST_NO_CAMEO : '';
+  return {entries, fill, tail: [fill(contract(count, settings.promptRules)), noCameo, budget, gpt, appearance].filter(Boolean).join('\n\n')};
 }
 /**
  * What the 助手 needs to write pictures the way this plugin draws them: the engine and 画风 in use, the user's own
@@ -1060,19 +1068,82 @@ export function assistantBlocks(message) {
   return found;
 }
 
+// Two-stage invisible picture marks (same strategy as core/protocol.js markDialogue / waveMarks):
+// Before SillyTavern's regex scripts run, picture blocks become 3-char Private Use Area marks with zero HTML
+// brackets or quotes so frontend beautifiers (JS templates, regex card wrappers, HTML attributes) are never broken.
+// After Regex & Markdown, safe marks expand to <span class="sttts-pic"> while marks inside framed code/HTML/script
+// zones are stripped cleanly and rendered in the floor's external gallery below .mes_text instead.
+const PIC_MARK_OPEN = '\uE010';
+const PIC_MARK_CLOSE = '\uE011';
+const PIC_MARK_BASE = 0xE900;
+const PIC_MARK_MAX = 0x03FF; // 1024 slots: U+E900..U+ECFF
+export const PIC_MARK_RE = /\uE010([\uE900-\uECFF])\uE011/g;
+const PIC_MARK_LEFT_RE = /\uE010[\uE900-\uECFF]?|\uE011/g;
+const FRAMED_PIC_BLOCK_RE = /```[\s\S]*?(?:```|$)|<(?:!doctype\s+html|html)\b[\s\S]*?(?:<\/html\s*>|$)/gi;
+const LEGACY_PIC_SPAN_RE = /<span\b[^>]*\bdata-sttts-pic="[^"]*"[^>]*><\/span\s*>/gi;
+const UNSAFE_HTML_ZONE_RE = /<(script|style|pre|code|textarea)\b[^>]*>[\s\S]*?<\/\1\s*>|<!--[\s\S]*?-->|<[^>]+>/gi;
+
+function picturePlaceholderHtml(tag, marker, {passive = false, pictures = {}} = {}) {
+  if (passive) {
+    const record = pictures[tag.hash], versions = record?.versions || (record?.url ? [record] : []);
+    const picture = versions[Math.min(versions.length - 1, Math.max(0, record?.index ?? versions.length - 1))];
+    return picture?.url ? `<img data-sttts-plain src="${escapeHTML(picture.url)}" alt="${escapeHTML(tag.prompt)}" loading="lazy">` : '';
+  }
+  return `<span class="sttts-pic" data-sttts-pic="${tag.index}" data-sttts-hash="${escapeHTML(tag.hash)}" data-sttts-token="${escapeHTML(marker)}"></span>`;
+}
+
+/** Replaces picture blocks with invisible PUA marks before regex beautifiers run; returns `{text, tags}`. */
+export function markPictures(message) {
+  const source = String(message ?? '');
+  const tags = parsePictures(source);
+  if (!tags.length) return {text: source, tags: []};
+  let out = '', at = 0;
+  for (const tag of tags) {
+    const mark = tag.index <= PIC_MARK_MAX ? PIC_MARK_OPEN + String.fromCharCode(PIC_MARK_BASE + tag.index) + PIC_MARK_CLOSE : '';
+    out += source.slice(at, tag.start) + mark;
+    at = tag.end;
+  }
+  return {text: out + source.slice(at), tags};
+}
+
+/** Strips all invisible picture marks (e.g. inside framed code/HTML pages or when disabled). */
+export const unmarkPictures = text => String(text ?? '').replace(PIC_MARK_RE, '').replace(PIC_MARK_LEFT_RE, '');
+
+/** Strips picture marks & legacy placeholders that landed inside fenced code blocks or full HTML pages. */
+export function unframePictures(text) {
+  return String(text ?? '').replace(FRAMED_PIC_BLOCK_RE, block => unmarkPictures(block).replace(LEGACY_PIC_SPAN_RE, ''));
+}
+
+/** Restores picture marks to placeholders after Regex & Markdown, stripping any mark inside unsafe HTML/script/code zones. */
+export function pictureMarks(html, tags = [], marker = '', {passive = false, pictures = {}} = {}) {
+  const source = String(html ?? '');
+  if (!source.includes(PIC_MARK_OPEN) && !source.includes(PIC_MARK_CLOSE)) return source;
+  const byIndex = new Map((Array.isArray(tags) ? tags : []).map(t => [t.index, t]));
+  const expandSafe = chunk => chunk
+    .replace(PIC_MARK_RE, (_, ch) => {
+      const tag = byIndex.get(ch.charCodeAt(0) - PIC_MARK_BASE);
+      return tag ? picturePlaceholderHtml(tag, marker, {passive, pictures}) : '';
+    })
+    .replace(PIC_MARK_LEFT_RE, '');
+  let out = '', at = 0;
+  UNSAFE_HTML_ZONE_RE.lastIndex = 0;
+  let m;
+  while ((m = UNSAFE_HTML_ZONE_RE.exec(source))) {
+    if (m.index > at) out += expandSafe(source.slice(at, m.index));
+    out += unmarkPictures(m[0]);
+    at = m.index + m[0].length;
+  }
+  if (at < source.length) out += expandSafe(source.slice(at));
+  return out;
+}
+
 /** Replaces picture blocks with placeholders that the host fills in after rendering. */
 export function renderPictures(message, marker, {passive = false, pictures = {}} = {}) {
   const tags = parsePictures(message);
   if (!tags.length) return message;
   let out = '', at = 0;
   for (const tag of tags) {
-    if (passive) {
-      const record = pictures[tag.hash], versions = record?.versions || (record?.url ? [record] : []);
-      const picture = versions[Math.min(versions.length - 1, Math.max(0, record?.index ?? versions.length - 1))];
-      out += message.slice(at, tag.start) + (picture?.url ? `<img data-sttts-plain src="${escapeHTML(picture.url)}" alt="${escapeHTML(tag.prompt)}" loading="lazy">` : '');
-      at = tag.end; continue;
-    }
-    out += message.slice(at, tag.start) + `<span class="sttts-pic" data-sttts-pic="${tag.index}" data-sttts-hash="${escapeHTML(tag.hash)}" data-sttts-token="${escapeHTML(marker)}"></span>`;
+    out += message.slice(at, tag.start) + picturePlaceholderHtml(tag, marker, {passive, pictures});
     at = tag.end;
   }
   return out + message.slice(at);

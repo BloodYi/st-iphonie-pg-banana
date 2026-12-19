@@ -294,6 +294,7 @@ export interface DrawPositionGrid { type: 'none' | 'thirds' | 'golden' | 'grid';
 export interface DrawMaskLook { color: string; opacity: number; border: boolean; pattern: 'solid' | 'stripes' | 'dots' | 'crosshatch' | 'grid' | 'checker' | 'hearts'; }
 export interface DrawSettings {
     selectionDraw?: boolean;
+    compatGallery?: boolean;
     storyNaiRef?: boolean;
     storyPaidSource?: string;
     /** 提示词片段, and their 分类 (groups as 画风 has them). */
@@ -351,7 +352,7 @@ export interface VibeSettings { enabled: boolean; use: { kind: '' | 'group' | 'v
 export interface VibeSummary { id: string; name: string; thumb: string; strength: number; ie: number; image: boolean; keys: string[]; ready?: string[]; ies?: Record<string, number[]>; }
 /** The vibes a picture would use: encode = how many need encoding first (2 Anlas each), over = left out by the free-tier guard. */
 export interface VibePlan { on: boolean; model: boolean; used: Array<{ id: string; name: string; strength: number; encode: boolean }>; skipped: Array<{ name: string; why: 'missing' | 'model' | 'no-encoding' }>; over: number; encode: number; extra: number; }
-export interface DrawSettingsPatch { storyNaiRef?: boolean; selectionDraw?: boolean; storyPaidSource?: string; mode?: 'separate' | 'inline' | 'manual'; strip?: boolean; chunks?: PromptChunk[]; stream?: boolean; autoDownload?: boolean; locks?: string[]; grid?: DrawGrid; positionGrid?: Partial<DrawPositionGrid>; maskLook?: Partial<DrawMaskLook>; enabled?: boolean; auto?: boolean; guard?: boolean; fold?: boolean; queue?: Partial<DrawQueueSettings>; params?: Partial<DrawParams>; activeStyle?: string; activePreset?: string; relay?: Partial<{ url: string; assumeOpus: boolean }>; vibe?: Partial<VibeSettings>; engine?: DrawEngine; gpt?: Partial<GptImageSettings>; comfy?: Partial<ComfySettings>; }
+export interface DrawSettingsPatch { storyNaiRef?: boolean; selectionDraw?: boolean; compatGallery?: boolean; storyPaidSource?: string; mode?: 'separate' | 'inline' | 'manual'; strip?: boolean; chunks?: PromptChunk[]; stream?: boolean; autoDownload?: boolean; locks?: string[]; grid?: DrawGrid; positionGrid?: Partial<DrawPositionGrid>; maskLook?: Partial<DrawMaskLook>; enabled?: boolean; auto?: boolean; guard?: boolean; fold?: boolean; queue?: Partial<DrawQueueSettings>; params?: Partial<DrawParams>; activeStyle?: string; activePreset?: string; relay?: Partial<{ url: string; assumeOpus: boolean }>; vibe?: Partial<VibeSettings>; engine?: DrawEngine; gpt?: Partial<GptImageSettings>; comfy?: Partial<ComfySettings>; }
 /** gap: seconds between two NovelAI requests (0-60). retries: how often an "account busy" (429) is retried (0-10). */
 export interface DrawQueueSettings { gap: number; retries: number; cloud: CloudQueueSettings; }
 /** Shared queue service (cloud-queue/worker.js) that everyone using one NovelAI account joins with the same room code. */
@@ -488,6 +489,8 @@ export interface ChatSettings { /** 表情包 */ stickers?: Sticker[]; presets: 
     avatars: Record<string, AvatarChoice>;
     /** Auto-assign sticky non-repeating built-in universal avatars for groups/contacts/strangers without explicit photos (default true). */
     defaultAvatars?: boolean;
+    /** Whether phone unfriending / blocking / friend-request outcomes are injected into the story prompt (default true). */
+    syncFriends?: boolean;
     /** One wallet for the whole phone. */
     wallet: Wallet;
     /** 逐条显示回复: an open chat shows a reply's messages one by one, after a typing bubble as long as each message. */
@@ -772,6 +775,14 @@ export type BackendEvent =
     | ({ type: 'bedtime'; revision: number } & Partial<ReturnType<BackendAPI['bedtimeStatus']>>);
 
 /** Framework-independent facade. Methods may throw validation/lifecycle errors. */
+export interface KeyStoreStatus {
+    mode: string;
+    fallback: boolean;
+    canRetry: boolean;
+    reason: string;
+    failedEngines: string[];
+    count: number;
+}
 export interface BackendFacade {
     listReadingBooks(): Promise<any[]>;
     getReadingBook(id: string): Promise<any>;
@@ -826,6 +837,8 @@ export interface BackendFacade {
     /** Matches existing contacts, character card, user persona and world-info sources to a natural-language group idea. */
     groupSuggestRun?(options?: { wish?: string; includeChar?: boolean; includeUser?: boolean; books?: string[]; signal?: AbortSignal }): Promise<{ groups: Array<{ name: string; watch: boolean; crowd: boolean; members: string[]; missingMembers: string[]; scene: string; reason: string; exists: boolean }>; newRoles: Array<{ name: string; aliases: string[]; gender: string; relation: string; persona: string; exists: boolean; existingName: string }>; stats: { truncated: boolean; totalChars: number; loreCount: number } }>;
     deleteRoute(id: string): Settings;
+    /** Unbinds a role from the open card (and its saves) without deleting the role itself. */
+    untagRoleCard(id: string): Route | null;
     /** Several at once: one save. */
     deleteRoutes(ids: string[]): Settings;
     /** Roles that are one person: the first with a voice stays, the others' names become its 别名. Returns the one kept. */
@@ -887,6 +900,12 @@ export interface BackendFacade {
     useKey(engine: Engine, index: number): void;
     setKey(engine: KeyEngine, key: string): void;
     clearKey(engine: KeyEngine): void;
+    /** Current health and persistence status of the local browser key store. */
+    keyStoreStatus(): KeyStoreStatus;
+    /** Waits for pending key store writes to commit to IndexedDB (rejecting if persistence fails). */
+    flushKeys(engines?: string[] | null): Promise<KeyStoreStatus>;
+    /** Re-opens IndexedDB after a transient cold-start/background failure and re-hydrates/flushes keys. */
+    recoverKeyStore(): Promise<KeyStoreStatus & { recovered: boolean }>;
     saveDraw(patch: DrawSettingsPatch): DrawSettings;
     imageConnectionList(engine: 'nai' | 'gpt'): ImageConnectionInfo[];
     saveImageConnection(engine: 'nai' | 'gpt', patch?: Partial<ImageConnection> & {key?: string}): ImageConnectionInfo;
@@ -1318,7 +1337,7 @@ export interface BackendFacade {
     /** Takes (or returns) what a contact sent: red packet, transfer or gift. Money goes into the wallet, a gift into 收到的礼物. */
     takeSent(threadId: string, messageId: string, accept?: boolean): Promise<ChatThread>;
     shopCatalog(): { premium: Record<'bubble' | 'frame' | 'background', Record<string, [string, number]>>; kinds: Record<string, string>; gifts: ShopGift[]; ledgerKinds: Record<string, string> };
-    saveChatOptions(patch: { pace?: boolean; defaultAvatars?: boolean; stickers?: Sticker[]; voiceText?: Partial<VoiceTextOptions>; profile?: Partial<ChatProfile>; starred?: string[]; /** null: back to the tavern's avatar */ avatars?: Record<string, AvatarChoice | null>;
+    saveChatOptions(patch: { pace?: boolean; defaultAvatars?: boolean; timeSync?: 'off' | 'story' | 'real'; syncFriends?: boolean; stickers?: Sticker[]; voiceText?: Partial<VoiceTextOptions>; profile?: Partial<ChatProfile>; starred?: string[]; /** null: back to the tavern's avatar */ avatars?: Record<string, AvatarChoice | null>;
         /** whose 自定义气泡 is whose (a person's own key → set id; null: as the user's) */ bubbleOf?: Record<string, string | null>;
         /** 角色专属表情包: a role's own key → their stickers (null or []: none) */ roleStickers?: Record<string, { name: string; photoId: string }[] | null>;
         /** 状态和签名 (0.9.35): a person's own key → what they set (merged; null takes it away) */ statusOf?: Record<string, { status?: string; text?: string; signature?: string } | null>;
@@ -1407,6 +1426,8 @@ export interface BackendFacade {
     voiceFormat(): string;
     /** Synthesizes a single Bookshelf novel read-aloud segment (Companion Edge-TTS or configured role/narration engine). */
     synthesizeBookSpeech(input: { text: string; role?: string; narration?: boolean; emotion?: string; speed?: number; edgeVoice?: string }): Promise<{ blob: Blob | null; engine: string; free: boolean; fromCache: boolean; useSystemSpeech: boolean; systemVoice?: string; rate?: number }>;
+    /** Reports how many voiced lines already hit AudioCache vs require fresh synthesis (for call replay cost notice). */
+    voiceCacheStats(lines: { role: string; text: string; translation?: string; emotion?: string }[]): Promise<{ total: number; cached: number; uncached: number; paidUncached: number }>;
 }
 
 export interface LatestMessage { id: number; lines: ParsedDialogueLine[]; }
@@ -1492,6 +1513,12 @@ export interface BackendAPI extends Omit<BackendFacade, 'exportBackup'> {
     chatBring(threadId: string, messageIds: string[]): Promise<{ threadId: string; name: string; count: number; text: string; ids: string[]; replaced: number }>;
     chatPendingBring(): { threadId: string; name: string; count: number } | null;
     chatCancelBring(): Promise<void>;
+    /** Current effective story clock info (live floor detection or manual override). */
+    storyClockInfo?(): { time: string; floor: number; manual: boolean; locked?: boolean; snippet?: string; detectedTime: string; detectedFloor: number; detectedSnippet?: string };
+    /** Sets or clears (empty string) a per-chat manual story time override (optionally locked across new floors). */
+    setManualStoryTime?(value: string, options?: { locked?: boolean }): { time: string; floor: number; manual: boolean; locked?: boolean; snippet?: string; detectedTime: string; detectedFloor: number; detectedSnippet?: string };
+    /** Active phone friend/block relations eligible for injection into the current story prompt. */
+    storyFriendsStatus?(): { enabled: boolean; items: Array<{ threadId: string; name: string; by: string; blocked: boolean; refused: number; reason: string; accepted: number }> };
     /** True while a reply for this chat is being generated. */
     chatTyping(threadId: string): boolean;
     /** 发送好友申请 to a contact who deleted the user: the contact decides (one model request). */

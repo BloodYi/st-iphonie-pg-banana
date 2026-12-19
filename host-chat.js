@@ -17,7 +17,7 @@ import {promptOn, promptText} from './core/prompt-rules.js';
 import {activeText} from './core/llm.js';
 import {requestAssistantText, hasCompletionService, loadCompletionModule} from './host-assistant.js';
 import {remindAt, remindLabel} from './core/remind.js';
-import {BOARDS, BOARD_TYPES, parseCell, fallbackMove, moveWords, cellsOf} from './core/board.js';
+import {BOARD_TYPES, moveWords, parseBoardMove, fallbackBoardMove, activeBoardMessage} from './core/board.js';
 import {ownerKey} from './core/wardrobe.js';
 import {sha256Hex} from './core/hash.js';
 import {cleanSearchQuery, normalizeSearchResults, normalizeSearchTrace, normalizeWebPage, parseSearchDecision, threadWebSearchMode} from './core/web-share.js';
@@ -555,7 +555,15 @@ export function createChatHost({context, settings, backend, notice = () => {}, m
       }
       // 小游戏对战: a move on the open board (when it is theirs to make), taking back their own last move, or giving up.
       if (item.kind === 'move' || item.kind === 'undo' || (item.kind === 'chain' && item.give && thread.type === 'dm')) {
-        const card = latest.messages.findLast(m => m.kind === 'game' && BOARD_TYPES.includes(m.game?.type) && m.game.open && m.game.them === item.from);
+        let card = null;
+        if (item.kind === 'move') {
+          const openBoards = latest.messages
+            .map((m, idx) => ({m, idx, ts: Math.max(Number(m.updatedAt) || 0, Number(m.at) || 0)}))
+            .filter(({m}) => m.kind === 'game' && BOARD_TYPES.includes(m.game?.type) && m.game.open && m.game.them === item.from && m.game.turn === item.from)
+            .sort((a, b) => (b.ts - a.ts) || (b.idx - a.idx));
+          card = openBoards.find(({m}) => parseBoardMove(m.game, item.cell, item.from).move)?.m || openBoards[0]?.m || null;
+        }
+        if (!card) card = activeBoardMessage(latest.messages, {them: item.from, preferWaiting: true});
         if (!card) { if (item.kind === 'move' && worth(moveWords(item.cell).rest)) out.push({from: item.from, kind: 'text', text: moveWords(item.cell).rest}); continue; }
         const g = card.game;
         if (item.kind === 'chain') { latest = await backend.chats.updateMessage(threadId, card.id, {game: {resigned: item.from}}); continue; }
@@ -564,12 +572,11 @@ export function createChatHost({context, settings, backend, notice = () => {}, m
           if (at >= 0 && !undone) { undone = true; latest = await backend.chats.updateMessage(threadId, card.id, {game: {moves: g.moves.slice(0, at)}}); out.push({from: item.from, kind: 'notice', target: 'me', text: '悔了一步棋'}); }
           continue;
         }
-        const {cell, rest} = moveWords(item.cell);
+        const {move: parsedMove, rest} = parseBoardMove(g, item.cell, item.from);
         if (g.turn === item.from) {
-          let at = parseCell(cell, BOARDS[g.type].size);
-          // A cell that is not there or not free: the move made for them instead.
-          if (at < 0 || cellsOf(g)[at]) at = fallbackMove(g, item.from);
-          if (at >= 0) latest = await backend.chats.updateMessage(threadId, card.id, {game: {moves: [...g.moves, {by: item.from, at}]}});
+          // A cell/move that is not valid or not legal: the engine picks a legal move for them instead.
+          const applied = parsedMove || fallbackBoardMove(g, item.from);
+          if (applied) latest = await backend.chats.updateMessage(threadId, card.id, {game: {moves: [...g.moves, applied]}});
         }
         if (worth(rest)) out.push({from: item.from, kind: 'text', text: rest});
         continue;
@@ -643,11 +650,14 @@ export function createChatHost({context, settings, backend, notice = () => {}, m
       if (firstReply) firstReply.searchTrace = searchTrace;
     }
     requireChat(valid);
-    // 小游戏对战: still their turn after a reply that was asked for (no cell of theirs fitted, or they named none): a move
+    // 小游戏对战: still their turn after a reply that was asked for (no move fitted, or they named none): a move
     // made for them, so the game goes on.
     if (board && thread.type === 'dm') {
-      const card = latest.messages.findLast(m => m.kind === 'game' && BOARD_TYPES.includes(m.game?.type) && m.game.open);
-      if (card && card.game.turn === card.game.them) { const at = fallbackMove(card.game, card.game.them); if (at >= 0) latest = await backend.chats.updateMessage(threadId, card.id, {game: {moves: [...card.game.moves, {by: card.game.them, at}]}}); }
+      const card = activeBoardMessage(latest.messages, {preferWaiting: true});
+      if (card && card.game.turn === card.game.them) {
+        const applied = fallbackBoardMove(card.game, card.game.them);
+        if (applied) latest = await backend.chats.updateMessage(threadId, card.id, {game: {moves: [...card.game.moves, applied]}});
+      }
     }
     // Their pictures are drawn the way 朋友圈's own are (onPosts).
     requireChat(valid);
@@ -849,35 +859,97 @@ export function createChatHost({context, settings, backend, notice = () => {}, m
     busy.set(threadId, job);
     return job;
   }
-  // Who is not friends with whom on the phone (every card's), for the story: kept here because inject() cannot wait.
+  // Who is not friends with whom on the phone (active DM window per contact), for the story: kept here because inject() cannot wait.
   // The group chats' names too, for the story's phone rule (<phone group="…">).
-  let cuts = [], cutsLoaded = false, groups = [];
+  let dmRows = [], cutsLoaded = false, cutsJob = null, groups = [];
   function refreshCuts() {
-    Promise.resolve().then(() => backend.chats.list()).then(list => {
+    const job = Promise.resolve().then(() => backend.chats.list()).then(list => {
       cutsLoaded = true;
-      const lately = at => at > 0 && Date.now() - at < 2 * 86400000;
-      cuts = list.filter(t => t.type === 'dm' && (t.friend || t.blocked || lately(t.befriended))).map(t => ({name: t.members[0], by: t.friend?.by || '', blocked: !!t.blocked, refused: Math.max(t.friend?.refused || 0, t.blocked?.refused || 0), reason: (t.blocked?.refused || 0) >= (t.friend?.refused || 0) ? t.blocked?.reason : t.friend?.reason, accepted: !t.friend && !t.blocked ? t.befriended : 0, space: t.space || '', save: t.save || ''}));
+      dmRows = list.filter(t => t.type === 'dm' && t.members?.[0]);
       groups = list.filter(t => t.type === 'group');
     }).catch(() => {});
+    cutsJob = job;
+    return job;
   }
   refreshCuts();
-  backend.subscribe?.(event => { if (event?.type === 'chat' && (event.friend || !Object.hasOwn(event, 'typing'))) refreshCuts(); });
-  /** The story knows who deleted or blocked whom on the phone (a 冷战 shows in the story too), and a 好友申请 just turned down. */
-  function friendsPlan() {
+  backend.subscribe?.(event => {
+    if (event?.type === 'space' || event?.type === 'partition' || (event?.type === 'chat' && (event.friend || !Object.hasOwn(event, 'typing')))) {
+      refreshCuts();
+    }
+  });
+  function storyCastSet(only = null) {
+    const names = new Set();
+    const add = n => { const s = String(n || '').trim(); if (s) names.add(s); };
+    if (Array.isArray(only)) {
+      for (const n of only) add(n);
+      return names;
+    }
+    const ctx = context();
+    if (!ctx) return names;
+    add(ctx.name2);
+    if (ctx.groupId !== undefined && ctx.groupId !== null && ctx.groupId !== '') {
+      const g = ctx.groups?.find(x => String(x?.id) === String(ctx.groupId));
+      for (const avatar of g?.members || []) add(ctx.characters?.find(c => c?.avatar === avatar)?.name);
+    }
+    const recent = (ctx.chat || []).filter(m => m && !m.is_system).slice(-8);
+    for (const m of recent) if (!m.is_user) add(m.name);
+    const text = recent.slice(-3).map(m => m.mes || '').join('\n');
+    if (text) {
+      for (const c of backend.contacts?.() || []) if (c?.name && text.includes(c.name)) add(c.name);
+    }
+    return names;
+  }
+  /** Active phone friend/block relations relevant to the current story space & cast (excludes deleted roles, old DM windows, and other cards). */
+  function activeFriendsForStory(only = null, {ignoreToggle = false} = {}) {
     if (!cutsLoaded) refreshCuts();
-    const here = backend.here?.(), user = userName(), list = cuts.filter(c => inSpace(c, here));
+    if (!ignoreToggle && settings().chat?.syncFriends === false) return [];
+    const here = backend.here?.();
+    if (here?.pending) return [];
+    const scopedDms = dmRows.filter(t => inSpace(t, here));
+    if (!scopedDms.length) return [];
+    const hasContactsApi = typeof backend.contacts === 'function';
+    const contactNames = hasContactsApi ? new Set((backend.contacts() || []).map(c => c?.name).filter(Boolean)) : null;
+    const cast = storyCastSet(only);
+    const seenNames = new Set();
+    const now = Date.now(), lately = at => at > 0 && now - at < 2 * 86400000;
+    const out = [];
+    for (const row of scopedDms) {
+      const name = row.members?.[0];
+      if (!name || seenNames.has(name)) continue;
+      seenNames.add(name);
+      if (contactNames && !contactNames.has(name)) continue;
+      const active = currentDm(scopedDms, name);
+      if (!active) continue;
+      const boundToSpace = Boolean(here?.key && (active.save === here.key || (!here.card && active.space === here.key) || (here.first && active.space === here.card)));
+      if (!boundToSpace && cast.size > 0 && !cast.has(name)) continue;
+      const by = active.friend?.by || '';
+      const blocked = !!active.blocked;
+      const rawRefused = Math.max(active.friend?.refused || 0, active.blocked?.refused || 0);
+      const refused = lately(rawRefused) ? rawRefused : 0;
+      const reason = (active.blocked?.refused || 0) >= (active.friend?.refused || 0) ? (active.blocked?.reason || '') : (active.friend?.reason || '');
+      const accepted = !active.friend && !active.blocked && lately(active.befriended) ? active.befriended : 0;
+      if (!by && !blocked && !refused && !accepted) continue;
+      out.push({threadId: active.id, name, by, blocked, refused, reason, accepted});
+    }
+    return out;
+  }
+  /** The story knows who deleted or blocked whom on the phone (a 冷战 shows in the story too), and a 好友申请 just turned down. */
+  function friendsPlan(only = null) {
+    const list = activeFriendsForStory(only);
     if (!list.length) return [];
+    const user = userName();
     const blocked = list.filter(c => c.blocked).map(c => c.name), mine = list.filter(c => c.by === 'me' && !c.blocked).map(c => c.name), theirs = list.filter(c => c.by === 'them').map(c => c.name);
-    const refused = list.filter(c => c.refused && Date.now() - c.refused < 2 * 86400000), accepted = list.filter(c => c.accepted).map(c => c.name);
+    const refused = list.filter(c => c.refused > 0), accepted = list.filter(c => c.accepted > 0).map(c => c.name);
     // How to ask, said only when the story can send to the phone at all (正文联动手机).
     const how = settings().chat.proactive?.on ? `（<${settings().general?.shortTags?'iphonie':'phone'}> 里单独一行写「名字：[好友申请] 验证消息」）` : '', they = names => names.length > 1 ? 'TA 们' : 'TA';
-    const text = ['【手机上的好友关系】',
+    const clauses = [
       mine.length ? `${user}在手机上把${mine.join('、')}删了好友：${they(mine)}发的消息${user}收不到，只能发好友申请${how}。` : '',
       blocked.length ? `${user}在手机上把${blocked.join('、')}拉黑了：${they(blocked)}发的消息、打的电话${user}都收不到（${they(blocked)}自己知道被拉黑了），只能发好友申请${how}。` : '',
       ...refused.map(c => `${c.name}发来的好友申请刚被${user}拒绝了。${c.reason ? '只有该申请人看到的拒绝留言（聊天原话）：' + JSON.stringify(c.reason.replace(/[<>]/g, ch => ch === '<' ? '＜' : '＞')) + '。' : ''}`),
       accepted.length ? `${user}刚在手机上把${accepted.join('、')}加回了好友（通过了好友申请），现在又能互发消息了。` : '',
-      theirs.length ? `${theirs.join('、')}在手机上把${user}删了好友：${user}发的消息会被拒收。` : ''].filter(Boolean).join(' ');
-    return [{key: 'sttts.entry.friends', text, position: 1, depth: 2, role: 0}];
+      theirs.length ? `${theirs.join('、')}在手机上把${user}删了好友：${user}发的消息会被拒收。` : ''].filter(Boolean);
+    if (!clauses.length) return [];
+    return [{key: 'sttts.entry.friends', text: ['【手机上的好友关系】', ...clauses].join(' '), position: 1, depth: 2, role: 0}];
   }
 
   // ---------- 主动发消息 ----------
@@ -903,20 +975,21 @@ export function createChatHost({context, settings, backend, notice = () => {}, m
     const s = settings();
     return s.chat.proactive?.on === true && ((s.general.voiceEnabled !== false && s.general.voiceMode === 'separate') || (s.draw.enabled && s.draw.mode === 'separate'));
   }
+  const storyContactNames = (only = null) => (backend.storyContacts ? backend.storyContacts(only) : backend.contacts()).map(c => c.name);
   /** The phone part's rule for that request; '' when there is no one to send anything, or it is not the phone's turn. */
   async function phoneAfterPlan() {
     if (!phoneTurn()) return '';
     const list = await backend.chats.list().catch(() => null);
     if (list) groups = list.filter(t => t.type === 'group');
-    return phoneAfterRule(activeChatPreset(settings().chat), {user: userName(), names: backend.contacts().map(c => c.name), groups: groupDescriptors(), images: !!backend.drawReady?.(), ...lifeRules()}) + (groupLimits() ? '\n' + groupLimits() : '');
+    return phoneAfterRule(activeChatPreset(settings().chat), {user: userName(), names: storyContactNames(), groups: groupDescriptors(), images: !!backend.drawReady?.(), ...lifeRules()}) + (groupLimits() ? '\n' + groupLimits() : '');
   }
   /** The 正文 rule for the story request while 正文联动手机 is on: who can send what, and how (<phone>). */
-  function storyPlan() {
-    const s = settings(), friends = friendsPlan();
+  function storyPlan(only = null) {
+    const s = settings(), friends = friendsPlan(only);
     if (!s.chat.proactive?.on || phoneAfter() || !phoneTurn()) return friends;
     refreshCuts();
     const preset = activeChatPreset(s.chat);
-    const options = {shortTags: s.general?.shortTags, user: userName(), names: backend.contacts().map(c => c.name),
+    const options = {shortTags: s.general?.shortTags, user: userName(), names: storyContactNames(only),
       groups: groupDescriptors(), images: !!backend.drawReady?.(), ...lifeRules()};
     return [...storyPhonePlan(preset, options, groupLimits()), ...friends];
   }
@@ -1651,6 +1724,8 @@ export function createChatHost({context, settings, backend, notice = () => {}, m
   return {
     bubbleRewrite, drawRoleSticker, clockTick, startClock, remindTick, groupTalk, outfitChanged, peekLater, makeGroup, letterTick, loreTest,
     readingReply, readingNote, reply, bring, bringPlan, tidyNotes, drawPhoto, storyPlan, storyReplied, deliver, phoneTextTarget, restoreLatestPhoneText, resolveContactName, phoneAfter, phoneAfterPlan, askFriend,
+    friendsReady: () => cutsJob || refreshCuts(),
+    storyFriendsStatus: (only = null) => ({enabled: settings().chat?.syncFriends !== false, items: activeFriendsForStory(only, {ignoreToggle: true})}),
     reroll: threadId => reply(threadId, {reroll: true}),
     /** 停止回复: the reply being written for this chat is let go. */
     cancel: threadId => { stops.get(threadId)?.abort(); },

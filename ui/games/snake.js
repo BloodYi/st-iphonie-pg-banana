@@ -19,7 +19,7 @@ export function stepSnake(snake, dir, food, n = N) {
 }
 
 export default {
-  id: 'snake', name: '贪吃蛇', icon: 'snake', art: '🐍', accent: '#2f9e5b', accentLight: '#9be7a6', note: '越吃越长', live: true,
+  id: 'snake', name: '贪吃蛇', icon: 'snake', art: '🐍', accent: '#3ab86b', accentLight: '#ebffc7', note: '越吃越长', live: true,
   how: '滑动、方向键或下面的按钮转向；从一边出去会从另一边回来，咬到自己才结束。每吃 4 颗就会出现限时金果，及时吃掉得 3 分。',
   make({doc, win, host, api, saved}) {
     const view = host.closest('.view'), room = view ? view.clientHeight - (host.getBoundingClientRect().top - view.getBoundingClientRect().top) - 190 : 340;
@@ -29,8 +29,8 @@ export default {
     host.append(c);
     host.insertAdjacentHTML('beforeend', pad());
     const stopPad = padKeys(host, d => turn(d));
-    let snake, dir, queue, food, score, wait, speed, over, previous, gold = 0;
-    const reduced = win.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+    let snake, dir, queue, food, score, wait, speed, over, previous, gold = 0, swallow = Infinity;
+    const reduced = api.lightMotion || (() => win.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
     const field = canvas(doc,size,size);
     // Cache 144 stationary checks. Only the snake and fruit need repainting.
     let palette;
@@ -47,9 +47,10 @@ export default {
       if (field.g) g.drawImage(field.canvas,0,0,size,size);
     }
     const tick = loop(win, dt => {
+      swallow += dt;
       wait -= dt;
       if (wait > 0) {
-        if (previous && !reduced) draw(Math.max(0, Math.min(1, 1 - wait/speed)));
+        if (previous && !reduced()) draw(Math.max(0, Math.min(1, 1 - wait/speed)));
         return;
       }
       wait += speed;
@@ -59,13 +60,14 @@ export default {
       previous = snake; snake = done.snake;
       if (done.ate) {
         score += gold > 0 ? 3 : 1;
-        api.score(score); api.sound?.(gold ? 'match' : 'eat');
+        swallow = 0;
+        api.score(score); api.sound?.(gold ? 'match' : 'eat', {pan:food[0]/(N-1)*2-1});
         speed = Math.max(70, 160 - (snake.length - 3) * 3);
         if (snake.length === N*N) { over = true; tick.stop(); draw(); api.over({score,win:true,text:'填满了整张地图！'}); return; }
         gold = (snake.length - 3)%4 === 0 ? 24 : 0;
         placeFood();
       } else if (gold) gold--;
-      draw(reduced ? 1 : Math.max(0, 1 - wait/speed));
+      draw(reduced() ? 1 : Math.max(0, 1 - wait/speed));
     });
     function placeFood() {
       const free = [];
@@ -91,7 +93,9 @@ export default {
         const dx = (x-prev[0]+N+1)%N-1, dy = (y-prev[1]+N+1)%N-1;
         const a = (x+.5-dx*(1-t))*cell, b = (y+.5-dy*(1-t))*cell;
         const paint = (px,py) => {
-          circle(px,py,cell*(i ? .49 : .55),i ? (i%2?'#36be93':'#48d0a2') : '#087a64');
+          const swell = reduced() ? 0 : Math.max(0, 1 - Math.abs(swallow/65-i)*.53);
+          circle(px,py,cell*((i ? .49 : .55)+swell*.14),i ? (i%2?'#36be93':'#48d0a2') : '#087a64');
+          if (swell > 0) circle(px,py,cell*.34*swell,'#ffe889a0');
           if (!i) {
             const [u,v] = STEP[dir];
             for (const sign of [-1,1]) {
@@ -117,7 +121,7 @@ export default {
       tick.stop();
       const mid = Math.floor(N / 2);
       snake = [[mid, mid], [mid - 1, mid], [mid - 2, mid]]; dir = 'right'; queue = []; score = 0; wait = 400; speed = 160; over = false;
-      previous = null; gold = 0; placeFood(); draw(); api.score(0);
+      previous = null; gold = 0; swallow = Infinity; placeFood(); draw(); api.score(0);
       tick.start();
     }
     swipes(c, turn, {immediate:true,min:13});

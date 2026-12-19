@@ -278,9 +278,46 @@ export class TTSBackend {
         });
         this.providers.fishMcp = new FishMcp({scope: this.settings.scope, fetcher: this.providers.fetcher, notice: this.notify, proxy: fishTavernProxy({fetcher: imageFetch, headers: tavernHeaders}), audioProxy: fishAudioProxy({fetcher: this.requestLog.fetch(imageFetch, 'Fish 音频取回'), headers: tavernHeaders})});
     }
+    #hydrateKeysFromStore() {
+        const loaded = this.keyStore.load();
+        for (const [engine, key] of loaded) {
+            if (engine === 'nai' || engine === 'gpt') this.imageKeys[engine] = parseTextKeys(key);
+            else if (engine === 'llm') this.textKeys = parseTextKeys(key);
+            else if (engine === 'embed') this.embedKeys = parseTextKeys(key);
+            else if (engine === 'brave') this.braveKey = String(key).trim();
+            else if (SONG_KEYS.includes(engine)) this.songKeys[engine] = key;
+            else if (engine === 'custom') this.providers.customKeys = parseTextKeys(key);
+            else this.providers.setKey(engine, key);
+        }
+        this.activateImageKeys();
+        return loaded.size;
+    }
+    keyStoreStatus() {
+        if (typeof this.keyStore.status === 'function') return clone(this.keyStore.status());
+        const fallback = this.keyStore.fallback === true;
+        return { mode: fallback ? 'fallback' : 'indexedDB', fallback, canRetry: false, reason: '', failedEngines: [], count: this.keyStore.load().size };
+    }
+    async flushKeys(engines = null) {
+        this.assertOpen();
+        const wanted = Array.isArray(engines) && engines.length ? engines.map(String) : undefined;
+        await this.keyStore.flush?.({ strict: true, ...(wanted ? { engines: wanted } : {}) });
+        return this.keyStoreStatus();
+    }
+    async recoverKeyStore() {
+        this.assertOpen();
+        if (typeof this.keyStore.recover !== 'function') return { recovered: false, ...this.keyStoreStatus() };
+        const result = await this.keyStore.recover();
+        if (result.recovered) {
+            this.#hydrateKeysFromStore();
+            const vaultMaterial = await this.keyStore.loadVaultMaterial?.().catch(() => null);
+            if (vaultMaterial && !this.closed) this.vaultState.unlocked = true;
+            this.emit('keys', { recovered: true });
+        }
+        return { ...clone(result), ...this.keyStoreStatus() };
+    }
     async initialize() {
         this.assertOpen();
-        try { await this.keyStore.open?.(); for (const [engine, key] of this.keyStore.load()) { if (engine === 'nai' || engine === 'gpt') this.imageKeys[engine] = parseTextKeys(key); else if (engine === 'llm') this.textKeys = parseTextKeys(key); else if (engine === 'embed') this.embedKeys = parseTextKeys(key); else if (engine === 'brave') this.braveKey = String(key).trim(); else if (SONG_KEYS.includes(engine)) this.songKeys[engine] = key; else if (engine === 'custom') this.providers.customKeys = parseTextKeys(key); else this.providers.setKey(engine, key); } this.activateImageKeys(); }
+        try { await this.keyStore.open?.(); this.#hydrateKeysFromStore(); }
         catch (error) { this.notify(error.message); }
         try {
             const phone = await this.library.getPhone();
@@ -2776,6 +2813,7 @@ export class TTSBackend {
             if (!['off', 'story', 'real'].includes(patch.timeSync)) throw Error('时间同步方式无效');
             next.chat.timeSync = patch.timeSync;
         }
+        if (patch?.syncFriends !== undefined) next.chat.syncFriends = patch.syncFriends !== false;
         // 0.9.47: 常用回应, and how 网名 look on 论坛 (a picture of one's own goes in avatars as 'net:' + 网名).
         if (Array.isArray(patch?.quickReactions)) next.chat.quickReactions = normalizeQuickReactions(patch.quickReactions);
         if (patch?.netFace !== undefined) { if (!['initial', 'own', 'role'].includes(patch.netFace)) throw Error('网名头像的样子无效'); next.chat.netFace = patch.netFace; }
@@ -3848,8 +3886,41 @@ export class TTSBackend {
     saveKey() { return this.space.key && validChatSave(this.space.save) ? `${this.space.key}#${this.space.save}` : ''; }
     /** What a new thing is marked with. Pending identities must not create shared, untagged data. */
     spaceTag() { this.assertSpaceReady(); return { space: this.cardKey(), ...(this.saveKey() ? { save: this.saveKey() } : {}) }; }
-    /** Who the picture rules name: the open card's people and the given speakers (null: everyone). */
-    drawCast(speakers = []) { return drawCast(this.seen, this.space, speakers); }
+    /** Who the picture rules name: the open card/chat's people and the given speakers (strict: never dump every card). */
+    drawCast(speakers = [], options = {}) { return drawCast(this.seen, this.here() || this.space, speakers, options); }
+    /** Removes the open card (and its chat-save bindings) from a role's cards list without deleting the role itself. */
+    untagRoleCard(id) {
+        const card = this.cardKey();
+        if (!card) return null;
+        const next = this.getState();
+        const route = next.routes.find(r => r.id === String(id));
+        if (!route) return null;
+        const prefix = card + '#';
+        const prev = Array.isArray(route.cards) ? route.cards : [];
+        const kept = prev.filter(k => k !== card && !String(k).startsWith(prefix));
+        if (kept.length !== prev.length) {
+            route.cards = kept;
+            this.save(next);
+        }
+        return clone(route);
+    }
+    /** Contacts eligible for 正文联动手机 story rules: respects active partition, and even with 分区 off excludes roles
+     *  explicitly bound only to OTHER cards so new cards never pull old characters into story group chats. */
+    storyContacts(only = null) {
+        const list = this.contacts();
+        if (this.here()) return list;
+        const card = this.cardKey();
+        if (!card) return list;
+        const members = new Set(this.space?.members || []);
+        const spoken = new Set(Array.isArray(only) ? only.map(n => String(n).trim()).filter(Boolean) : []);
+        const byName = new Map((this.seen.routes || []).map(r => [r.name, r]));
+        return list.filter(c => {
+            if (members.has(c.name) || spoken.has(c.name)) return true;
+            const r = byName.get(c.name);
+            if (!r || !Array.isArray(r.cards) || !r.cards.length) return true;
+            return r.cards.includes(card) || r.cards.some(k => String(k).startsWith(card + '#'));
+        });
+    }
     /** The roles that speak in a card's story belong to that card's contacts. Saved only when something changed. */
     tagRoles(names, key = this.space.key) {
         // Met in a tavern chat: that goes for its card as well.
@@ -4513,7 +4584,42 @@ export class TTSBackend {
     speak(line) {
         const lines = (Array.isArray(line) ? line : [line]).filter(l => l?.role && l.text);
         if (!lines.length) throw Error('这条语音没有内容');
-        return this.player.start(lines.map(l => ({ role: l.role, emotion: l.emotion || 'calm', text: l.text, translation: l.translation || '', ...(l.narration ? { narration: true } : {}) })), () => !this.closed);
+        return this.player.start(lines.map(l => ({ role: l.role, emotion: l.emotion || 'calm', text: l.text, translation: l.translation || '', ...(l.narration ? { narration: true } : {}), ...(l.effect ? { effect: l.effect } : {}) })), () => !this.closed);
+    }
+    /** Reports how many voiced lines already exist in AudioCache vs require fresh synthesis (for call replay cost notice). */
+    async voiceCacheStats(lines = []) {
+        this.assertOpen();
+        const s = this.seen;
+        let total = 0, cached = 0, uncached = 0, paidUncached = 0;
+        const customUrl = String(s.connections.custom?.params?.url || '');
+        const localCustom = /^https?:\/\/(?:127\.|localhost|0\.0\.0\.0|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|\[::1\])/i.test(customUrl);
+        for (const raw of Array.isArray(lines) ? lines : []) {
+            const role = String(raw?.role || '').trim();
+            const text = String(raw?.text || '').trim();
+            if (!role || !text) continue;
+            const route = findRoute(s.routes, role);
+            const hasVoice = Boolean(
+                route?.voice?.trim()
+                || (route?.engine === 'fish' && s.connections.fish?.params?.references?.length)
+                || (route?.engine === 'mini' && s.connections.mini?.params?.timbre_weights?.length),
+            );
+            if (!route || !hasVoice) continue;
+            total++;
+            let hit = false;
+            if (s.general.cacheEnabled) {
+                try {
+                    const line = { role: route.name, emotion: String(raw?.emotion || 'calm'), text, translation: String(raw?.translation || '') };
+                    const { key } = await this.player.requestOf(line, route, s);
+                    hit = this.player.readyAudio.has(key) || Boolean(await this.cache.get(key));
+                } catch { hit = false; }
+            }
+            if (hit) cached++;
+            else {
+                uncached++;
+                if (!(route.engine === 'custom' && localCustom)) paidUncached++;
+            }
+        }
+        return { total, cached, uncached, paidUncached };
     }
     /**
      * Synthesizes a single audiobook segment into an audio Blob without interrupting chat dialogue playback.
@@ -4639,7 +4745,7 @@ export class TTSBackend {
     #previewSoon(id) {
         if (!id || typeof createImageBitmap !== 'function' || this.#previewing.has(id)) return;
         this.#previewing.add(id);
-        const idle = () => new Promise(resolve => typeof requestIdleCallback === 'function' ? requestIdleCallback(() => resolve(), { timeout: 2000 }) : setTimeout(resolve, 50));
+        const idle = () => new Promise(resolve => typeof requestIdleCallback === 'function' ? requestIdleCallback(() => resolve(), { timeout: 2000 }) : setTimeout(resolve, 250));
         this.#previews = this.#previews.then(idle).then(async () => {
             if (this.closed || await this.library.getPreview?.(id)) return;
             const photo = await this.library.getPhoto(id);
@@ -5035,10 +5141,10 @@ export class TTSBackend {
             savePreset: preset => this.savePreset(preset), deletePreset: id => this.deletePreset(id), selectPreset: id => this.selectPreset(id),
             validatePreset: preset => { try { validatePreset(preset); return ''; } catch (error) { return message(error); } },
             previewPrompt: preset => this.previewPrompt(preset), promptPlan: () => clone(promptPlan(this.seen, modelRules(this.seen))), rolesHere: () => clone(this.seen.routes), parse: text => this.parse(text),
-            voiceBalance: (engine, refresh) => this.voiceBalance(engine, refresh), keyStatus: engine => this.keyStatus(engine), keyHint: engine => this.keyHint(engine), keyPool: engine => this.keyPool(engine), keyList: engine => this.keyList(engine), keyNote: (engine, selector) => this.keyNote(engine, selector), setKeyNote: (engine, note, selector) => this.setKeyNote(engine, note, selector), addKeys: (engine, value) => this.addKeys(engine, value), removeKey: (engine, index) => this.removeKey(engine, index), useKey: (engine, index) => this.useKey(engine, index), setKey: (engine, key) => this.setKey(engine, key), clearKey: engine => this.clearKey(engine),
+            voiceBalance: (engine, refresh) => this.voiceBalance(engine, refresh), keyStatus: engine => this.keyStatus(engine), keyHint: engine => this.keyHint(engine), keyPool: engine => this.keyPool(engine), keyList: engine => this.keyList(engine), keyNote: (engine, selector) => this.keyNote(engine, selector), setKeyNote: (engine, note, selector) => this.setKeyNote(engine, note, selector), addKeys: (engine, value) => this.addKeys(engine, value), removeKey: (engine, index) => this.removeKey(engine, index), useKey: (engine, index) => this.useKey(engine, index), setKey: (engine, key) => this.setKey(engine, key), clearKey: engine => this.clearKey(engine), keyStoreStatus: () => this.keyStoreStatus(), flushKeys: engines => this.flushKeys(engines), recoverKeyStore: () => this.recoverKeyStore(),
             setStyleCover: (id, blob) => this.setStyleCover(String(id), blob), clearStyleCover: id => this.clearStyleCover(String(id)),
             setRoleRef: (id, blob) => this.setRoleRef(String(id), blob), clearRoleRef: id => this.clearRoleRef(String(id)),
-            arrangeRoles: tree => this.arrangeRoles(clone(tree)), sortRolesByCard: cards => this.sortRolesByCard(clone(cards || [])), deleteRoutes: ids => this.deleteRoutes(clone(ids || [])), mergeRoutes: ids => this.mergeRoutes(clone(ids || [])), saveDraw: patch => this.saveDraw(patch), importStylePack: data => this.importStylePack(data), saveStyle: style => this.saveStyle(style), deleteStyle: id => this.deleteStyle(id), deleteStyles: ids => this.deleteStyles(clone(ids || [])), arrangeStyles: tree => this.arrangeStyles(clone(tree)), arrangeChunks: tree => this.arrangeChunks(clone(tree)),
+            arrangeRoles: tree => this.arrangeRoles(clone(tree)), sortRolesByCard: cards => this.sortRolesByCard(clone(cards || [])), untagRoleCard: id => this.untagRoleCard(id), deleteRoutes: ids => this.deleteRoutes(clone(ids || [])), mergeRoutes: ids => this.mergeRoutes(clone(ids || [])), saveDraw: patch => this.saveDraw(patch), importStylePack: data => this.importStylePack(data), saveStyle: style => this.saveStyle(style), deleteStyle: id => this.deleteStyle(id), deleteStyles: ids => this.deleteStyles(clone(ids || [])), arrangeStyles: tree => this.arrangeStyles(clone(tree)), arrangeChunks: tree => this.arrangeChunks(clone(tree)),
             imageConnectionList: engine => this.imageConnectionList(engine), saveImageConnection: (engine, patch) => this.saveImageConnection(engine, patch), selectImageConnection: (engine, id) => this.selectImageConnection(engine, id), deleteImageConnection: (engine, id) => this.deleteImageConnection(engine, id),
             drawReady: () => this.drawReady(), drawMissing: () => this.drawMissing(), paidPrompt: () => this.paidPrompt(), comfyCatalog: url => this.comfyCatalog(url), comfyClips: options => this.comfyClips(options), comfyWorkflows: () => this.comfyWorkflows(), comfyWorkflow: name => this.comfyWorkflow(name),
             saveComfyWorkflow: patch => this.saveComfyWorkflow(patch), selectComfyWorkflow: id => this.selectComfyWorkflow(id), deleteComfyWorkflow: id => this.deleteComfyWorkflow(id),
@@ -5192,6 +5298,7 @@ export class TTSBackend {
             chatShowVersion: (id, index) => this.chatShowVersion(id, index),
             speak: line => this.speak(clone(line)), retakeVoice: line => this.retakeVoice(clone(line)), voiceFormat: () => this.voiceFormat(),
             synthesizeBookSpeech: input => this.synthesizeBookSpeech(clone(input || {})),
+            voiceCacheStats: lines => this.voiceCacheStats(clone(lines || [])),
         };
         const settings = () => this.settings;
         return Object.freeze({ apiVersion: BACKEND_API_VERSION, defaultPrompt: DEFAULT_PROMPT, get defaultFormat() { return builtinVoiceFormat(DEFAULT_FORMAT,settings().general.shortTags); },

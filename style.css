@@ -9,6 +9,7 @@
 #sttts-panel:not(.floating){position:fixed;inset:auto;margin:0;box-sizing:border-box;min-width:0;min-height:0;max-width:none;max-height:none;transform:none;translate:none;rotate:none;scale:none;z-index:2147482000;background:#eef3fb;box-shadow:0 0 0 100vmax #eef3fb;overscroll-behavior:none}
 @media (prefers-color-scheme:dark){#sttts-panel:not(.floating):not([data-theme="light"]){background:#0c1222;box-shadow:0 0 0 100vmax #0c1222}}
 #sttts-panel[data-theme="dark"]:not(.floating){background:#0c1222;box-shadow:0 0 0 100vmax #0c1222}
+[data-sttts-panel-hidden="1"]{content-visibility:hidden!important;visibility:hidden!important;opacity:0!important;pointer-events:none!important}
 #sttts-panel::backdrop{background:#0d103088;-webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px)}
 /* On a computer: a floating phone beside the story (index.js placePanel). The inner .device owns its box-shadow,
    avoiding a full-iframe alpha-mask filter:drop-shadow pass on every animation frame. */
@@ -73,6 +74,8 @@
 /* ---------- In-text pictures (<img> tags written by the model) ----------
    The placeholder is matched by [data-sttts-pic]: the tavern prefixes classes inside messages with custom-. */
 #chat [data-sttts-pic]{--sttts-quote:var(--SmartThemeQuoteColor,currentColor);--sttts-body:var(--SmartThemeBodyColor,currentColor);display:block;width:min(100%,300px);margin:8px 0 12px;overflow-anchor:none}
+#chat .sttts-pic-gallery{display:flex;flex-direction:column;gap:8px;margin:10px 0 4px;overflow-anchor:none}
+#chat .sttts-pic-gallery [data-sttts-pic]{margin:0}
 #chat [data-sttts-pic][data-state="done"],#chat [data-sttts-pic][data-state="generating"]{width:min(100%,560px);margin:10px 0 14px}
 #chat [data-sttts-pic][data-state="done"] .sttts-pic-frame{box-shadow:none;background:none}
 #chat .sttts-pic-note{position:absolute;left:8px;right:8px;bottom:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 6px 6px 12px;border-radius:10px;font-size:.8em;color:#fff;background:rgba(10,12,24,.62);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px)}

@@ -15,7 +15,7 @@ import {NARRATOR} from './narration.js';
 import {storyText, NARRATION_SKIP} from './story-scope.js';
 import {phoneTagSpans, stripPhoneComments, cleanPhoneLine} from './phone-tags.js';
 import {normalizeBubbleSets, normalizeBubbleOf} from './bubble-css.js';
-import {BOARDS, BOARD_TYPES, boardText, cellName} from './board.js';
+import {BOARDS, BOARD_TYPES, boardText, cellName, boardLegalHint, activeBoardMessage, formatMMCode} from './board.js';
 import {ownerName} from './wardrobe.js';
 import {normalizePets} from './pets.js';
 import {formatStoryLine, formatChatTranscript} from './prompt-time.js';
@@ -94,7 +94,7 @@ export function timeSyncMode(settingsOrChat, prompts = null) {
   return raw === 'story' ? 'story' : 'off';
 }
 export function defaultChat() {
-  return {presets: [{...structuredClone(DEFAULT_PRESET), memory: normalizeMemory()}], activePreset: 'default', contacts: [], voiceText: {...DEFAULT_VOICE_TEXT}, profile: normalizeProfile(), starred: [], avatars: {}, defaultAvatars: true, timeSync: 'off', partition: 'none', pace: true, wallet: defaultWallet(), stickers: [], proactive: normalizeProactive(), remarks: {}, netNames: {}, bubbleSets: [], bubbleOf: {}, roleStickers: {}, bgOf: {}, statusOf: {}, peeked: {}, autoReply: false, withCoReading: false, webSearch: defaultWebSearch(), patOf: {}, pets: normalizePets(), quickReactions: [...REACTIONS], netFace: 'initial'};
+  return {presets: [{...structuredClone(DEFAULT_PRESET), memory: normalizeMemory()}], activePreset: 'default', contacts: [], voiceText: {...DEFAULT_VOICE_TEXT}, profile: normalizeProfile(), starred: [], avatars: {}, defaultAvatars: true, timeSync: 'off', syncFriends: true, partition: 'none', pace: true, wallet: defaultWallet(), stickers: [], proactive: normalizeProactive(), remarks: {}, netNames: {}, bubbleSets: [], bubbleOf: {}, roleStickers: {}, bgOf: {}, statusOf: {}, peeked: {}, autoReply: false, withCoReading: false, webSearch: defaultWebSearch(), patOf: {}, pets: normalizePets(), quickReactions: [...REACTIONS], netFace: 'initial'};
 }
 
 const text = (value, max) => String(value ?? '').slice(0, max);
@@ -316,7 +316,7 @@ export function normalizeChat(value) {
   const presets = (Array.isArray(value.presets) && value.presets.length ? value.presets : base.presets).map(normalizeChatPreset);
   const contacts = (Array.isArray(value.contacts) ? value.contacts : []).slice(0, CHAT_LIMITS.contacts).map(normalizeContact).filter(c => c.name);
   const starred = [...new Set((Array.isArray(value.starred) ? value.starred : []).map(n => text(n, 40).trim()).filter(Boolean))].slice(0, CHAT_LIMITS.contacts);
-  return {presets, activePreset: presets.some(p => p.id === value.activePreset) ? value.activePreset : presets[0].id, contacts, voiceText: normalizeVoiceText(value.voiceText), profile: normalizeProfile(value.profile), wallet: normalizeWallet(value.wallet), starred, avatars: normalizeAvatars(value.avatars), defaultAvatars: value.defaultAvatars !== false, timeSync: TIME_SYNC_MODES.includes(value.timeSync) ? value.timeSync : base.timeSync, partition: ['card', 'chat'].includes(value.partition) ? value.partition : 'none', ...(value.firstSaves && typeof value.firstSaves === 'object' ? {firstSaves: Object.fromEntries(Object.entries(value.firstSaves).filter(([, v]) => typeof v === 'string').slice(-500))} : {}), pace: value.pace !== false, stickers: normalizeStickers(value.stickers), proactive: normalizeProactive(value.proactive), remarks: normalizeNames(value.remarks, 20), netNames: normalizeNames(value.netNames, 30),
+  return {presets, activePreset: presets.some(p => p.id === value.activePreset) ? value.activePreset : presets[0].id, contacts, voiceText: normalizeVoiceText(value.voiceText), profile: normalizeProfile(value.profile), wallet: normalizeWallet(value.wallet), starred, avatars: normalizeAvatars(value.avatars), defaultAvatars: value.defaultAvatars !== false, timeSync: TIME_SYNC_MODES.includes(value.timeSync) ? value.timeSync : base.timeSync, syncFriends: value.syncFriends !== false, partition: ['card', 'chat'].includes(value.partition) ? value.partition : 'none', ...(value.firstSaves && typeof value.firstSaves === 'object' ? {firstSaves: Object.fromEntries(Object.entries(value.firstSaves).filter(([, v]) => typeof v === 'string').slice(-500))} : {}), pace: value.pace !== false, stickers: normalizeStickers(value.stickers), proactive: normalizeProactive(value.proactive), remarks: normalizeNames(value.remarks, 20), netNames: normalizeNames(value.netNames, 30),
     // 自定义气泡 (core/bubble-css.js): the sets, and whose set is whose.
     bubbleSets: normalizeBubbleSets(value.bubbleSets), bubbleOf: normalizeBubbleOf(value.bubbleOf), roleStickers: normalizeRoleStickers(value.roleStickers), bgOf: normalizeBgOf(value.bgOf),
     // 状态和签名, 查手机 × 聊天 (0.9.35).
@@ -649,20 +649,92 @@ export function gameNotes(prompts, messages, user = '我') {
   if (vote) { const g = vote.game; out.push(promptText(prompts, 'games', 'vote', {'用户': user, '问题': g.question, '选项': g.options.map(o => `「${o}」`).join('、'), '已投': g.votes.map(v => nameOf(v.from, user)).join('、')})); }
   if (truth && messages.indexOf(truth) >= messages.length - 8) { const g = truth.game; out.push(promptText(prompts, 'games', 'truth', {'用户': user, '谁': nameOf(g.target, user), '是用户': g.target === 'me', '已选': g.choice})); }
   if (chain) { const g = chain.game; out.push(promptText(prompts, 'games', 'chain', {'用户': user, '玩法': CHAIN_MODES[g.mode], '最后一句': `${nameOf(g.entries.at(-1).from, user)}：${g.entries.at(-1).text}`, '成语': g.mode === 'idiom'})); }
-  // 小游戏对战 (0.9.35): the board going on (or just over: they may say something about it), as it stands.
-  const board = games.findLast(m => BOARD_TYPES.includes(m.game.type));
-  if (board && (board.game.open || messages.indexOf(board) >= messages.length - 4)) {
+  // 小游戏对战 (0.9.35+): prioritize the most recently active open board (preferring one awaiting their turn),
+  // so multiple simultaneous boards (e.g. chess + ttt) route cleanly without getting stuck on a finished or older card.
+  const board = activeBoardMessage(messages, {preferWaiting: true, allowRecentClosed: true});
+  if (board) {
     const g = board.game, last = g.moves.at(-1), size = BOARDS[g.type].size;
-    out.push(promptText(prompts, 'games', 'board', {'用户': user, '对象': g.them, '棋': BOARDS[g.type].name, '五子棋': g.type === 'gomoku',
-      '棋子': g.first === g.them ? '×' : '○', '对方棋子': g.first === 'me' ? '×' : '○', '棋盘': boardText(g),
-      '刚下': last ? `${nameOf(last.by, user)}下在了 ${cellName(last.at, size)}` : '', '结果': boardResult(g, user), '轮到': g.turn === g.them, '等用户': g.turn === 'me'}));
+    if (g.type === 'chess') {
+      const lastDesc = last ? `${nameOf(last.by, user)}走了 ${g.lastMove?.san ? `${g.lastMove.san}（${last.uci}）` : last.uci}` : '';
+      out.push(promptText(prompts, 'games', 'chess', {
+        '用户': user, '对象': g.them,
+        '棋子': g.first === g.them ? '白棋（大写）' : '黑棋（小写）',
+        '对方棋子': g.first === 'me' ? '白棋（大写）' : '黑棋（小写）',
+        '棋盘': boardText(g),
+        '刚下': lastDesc,
+        '将军': !!g.inCheck,
+        '合法走法': g.turn === g.them ? boardLegalHint(g, 28) : '',
+        '结果': boardResult(g, user), '轮到': g.turn === g.them, '等用户': g.turn === 'me',
+      }));
+    } else if (g.type === 'reversi') {
+      const score = g.counts ? `${user} ${g.counts.me} : ${g.counts.them} ${g.them}` : '';
+      out.push(promptText(prompts, 'games', 'reversi', {
+        '用户': user, '对象': g.them,
+        '棋子': g.first === g.them ? '● 黑棋' : '○ 白棋',
+        '对方棋子': g.first === 'me' ? '● 黑棋' : '○ 白棋',
+        '棋盘': boardText(g),
+        '比分': score,
+        '刚下': last ? `${nameOf(last.by, user)}下在了 ${cellName(last.at, size)}` : '',
+        '合法走法': g.turn === g.them ? boardLegalHint(g, 24) : '',
+        '结果': boardResult(g, user), '轮到': g.turn === g.them, '等用户': g.turn === 'me',
+      }));
+    } else if (g.type === 'connect4') {
+      out.push(promptText(prompts, 'games', 'connect4', {
+        '用户': user, '对象': g.them,
+        '棋子': g.first === g.them ? '● 红子' : '○ 黄子',
+        '对方棋子': g.first === 'me' ? '● 红子' : '○ 黄子',
+        '棋盘': boardText(g),
+        '刚下': last ? `${nameOf(last.by, user)}落在了第 ${last.col + 1} 列` : '',
+        '合法走法': g.turn === g.them ? boardLegalHint(g) : '',
+        '结果': boardResult(g, user), '轮到': g.turn === g.them, '等用户': g.turn === 'me',
+      }));
+    } else if (g.type === 'hex') {
+      out.push(promptText(prompts, 'games', 'hex', {
+        '用户': user, '对象': g.them,
+        '棋子': g.first === g.them ? '● 红子（连上下边 A↔G）' : '○ 蓝子（连左右边 1↔7）',
+        '对方棋子': g.first === 'me' ? '● 红子（连上下边 A↔G）' : '○ 蓝子（连左右边 1↔7）',
+        '棋盘': boardText(g),
+        '刚下': last ? `${nameOf(last.by, user)}下在了 ${cellName(last.at, size)}` : '',
+        '结果': boardResult(g, user), '轮到': g.turn === g.them, '等用户': g.turn === 'me',
+      }));
+    } else if (g.type === 'quoridor') {
+      out.push(promptText(prompts, 'games', 'quoridor', {
+        '用户': user, '对象': g.them,
+        '棋子': g.first === g.them ? '▲（目标走到 A 行）' : '▼（目标走到 G 行）',
+        '对方棋子': g.first === 'me' ? '▲（目标走到 A 行）' : '▼（目标走到 G 行）',
+        '棋盘': boardText(g),
+        '刚下': last ? `${nameOf(last.by, user)}执行了 ${last.act}` : '',
+        '合法走法': g.turn === g.them ? boardLegalHint(g) : '',
+        '结果': boardResult(g, user), '轮到': g.turn === g.them, '等用户': g.turn === 'me',
+      }));
+    } else if (g.type === 'mastermind') {
+      const charIsSetter = g.first === 'me';
+      out.push(promptText(prompts, 'games', 'mastermind', {
+        '用户': user, '对象': g.them,
+        '密底': charIsSetter ? formatMMCode(g.secret) : '',
+        '棋盘': boardText(g),
+        '刚下': last ? `${nameOf(last.by, user)}猜了「${formatMMCode(last.code)}」，得到 ${last.exact} 绿 ${last.misplaced} 白` : '',
+        '结果': boardResult(g, user),
+        '轮到': g.turn === g.them,
+        '等用户': g.turn === 'me',
+      }));
+    } else {
+      const ruleExtra = g.type === 'infinitettt'
+        ? '每人棋盘上最多同时留 3 颗子！落第 4 颗时，最早那颗子会立刻消失，绝无平局；横、竖、斜连成三个就赢。'
+        : '';
+      out.push(promptText(prompts, 'games', 'board', {'用户': user, '对象': g.them, '棋': BOARDS[g.type].name, '五子棋': g.type === 'gomoku',
+        '规则说明': ruleExtra,
+        '棋子': g.first === g.them ? '×' : '○', '对方棋子': g.first === 'me' ? '×' : '○', '棋盘': boardText(g),
+        '刚下': last ? `${nameOf(last.by, user)}下在了 ${cellName(last.at, size)}` : '', '结果': boardResult(g, user), '轮到': g.turn === g.them, '等用户': g.turn === 'me'}));
+    }
   }
   return out.join('\n');
 }
 /** How a board game ended, said for the record: 「小林赢了」「平局」「凛认输了」 ('' while it goes on). */
 export function boardResult(g, user = '我') {
-  if (g.winner === 'draw') return '平局';
+  if (g.winner === 'draw') return g.reason === 'stalemate' ? '逼和平局' : '平局';
   if (g.resigned) return `${nameOf(g.resigned, user)}认输了`;
+  if (g.winner && g.type === 'chess' && g.reason === 'checkmate') return `将死，${nameOf(g.winner, user)}赢了`;
   return g.winner ? `${nameOf(g.winner, user)}赢了` : '';
 }
 /**
@@ -999,8 +1071,8 @@ function special(from, content, {names, user, stickers = []}) {
       return {from, kind: 'status', status: key, text: (more || (PROFILE_STATUS[key] === word.trim() ? '' : word.trim())).slice(0, 20)};
     }
     case '个性签名': case '改签名': case '签名': return all && all.length <= 80 && !/[:：]\s*$/.test(all) ? {from, kind: 'sign', text: all.replace(/^[「“"]|[」”"]$/g, '').trim()} : null;
-    // 小游戏对战 (0.9.35): 「[落子] B2」 on the open board (the host finds the cell); 「[悔棋]」 takes back one's own last move.
-    case '落子': case '下棋': return all ? {from, kind: 'move', cell: all.slice(0, 60)} : null;
+    // 小游戏对战 (0.9.35+): 「[落子] B2」 / 「[落子] e7e5」 / 「[走子] Nf6」 on the open board; 「[悔棋]」 takes back one's own last move.
+    case '落子': case '下棋': case '走子': return all ? {from, kind: 'move', cell: all.slice(0, 60)} : null;
     case '悔棋': return {from, kind: 'undo'};
     // 备忘录 × 聊天 (0.9.35): 「[备忘] 要记的事｜什么时候提醒」 — into the user's 备忘录, reminded at that time.
     case '备忘录': case '记备忘': case '备忘': case '提醒': { const [what, ...when] = all.split(/[|｜]/); return what.trim() ? {from, kind: 'memo', text: what.trim().slice(0, 200), when: when.join(' ').trim().slice(0, 40)} : null; }
