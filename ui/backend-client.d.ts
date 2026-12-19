@@ -1003,6 +1003,11 @@ export interface BackendFacade {
     vibePlan(model?: string): VibePlan;
     /** Generates one image and saves it to the album. Rejects paid requests unless allowPaid. */
     generateImage(input: DrawInput): Promise<DrawResult>;
+    /** Configured PG-only targets; safe to list without returning connection keys. */
+    pgEditConnections(): Array<{id: string; name: string; address: string; model: string; current: boolean}>;
+    /** One explicit PG image edit (does not change defaults or save the image to the album). */
+    pgEditImage(input: {connectionId: string; address: string; model: string; prompt: string; image: string;
+        aspect: '1:1' | '3:2' | '2:3'; allowPaid: true; signal?: AbortSignal}): Promise<Blob>;
     reference(file: Blob & { readonly name?: string }): Promise<string>;
     listReferences(): Promise<ReferenceMetadata[]>;
     deleteReference(id: string): Promise<void>;

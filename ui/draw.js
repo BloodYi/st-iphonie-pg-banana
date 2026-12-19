@@ -1,4 +1,5 @@
 import {isPG, pgParams} from './pg-panel.js';
+import {openPgEdit, pgEditEntry} from './pg-edit.js';
 import {createView, esc, btn, field, input, select, textArea, toggle, heading, help, groupTitle, avatar, empty, pictureCopies} from './common.js';
 import {icon} from './icons.js';
 import {saveFile, shareFile, canShareFiles} from '../download.js';
@@ -319,6 +320,7 @@ export function drawApp(ctx) {
     // (正文出图, how story replies get pictures, is set in 设置 → 正文 since 0.9.31: this app is its engines, 画风 and drawing.)
     v.draw(heading('绘图', headChips ? `<div class="draw-head-chips">${headChips}</div>` : '', engineName(e))
       + `<div class="segmented draw-engines" role="group" aria-label="用哪个画">${api.drawCatalog.engines.map(k => `<button data-action="draw-engine" data-pick="${k}" aria-pressed="${k === e}">${esc(engineName(k))}</button>`).join('')}</div>`
+      + pgEditEntry()
       + (keyed ? '' : `<div class="banner">${icon('key')}<span>${esc(api.drawMissing())}。</span>${btn('go-key', '去填写', 'chip-button')}</div>`)
       + queueCard()
       + `<div class="draw-meta draw-meta-single">${btn('pick-style', (style().cover ? `<img class="chip-cover" src="${esc(style().cover.thumb)}" alt="" draggable="false">` : icon('layers')) + `<span class="style-chip-name">${esc(style().name)}</span>` + icon('down'), 'chip-button')}${e === 'nai' ? btn('artist-lab', icon('vial') + '炼丹', 'chip-button artist-lab-btn', 'title="画师炼丹"') : ''}${e === 'nai' ? `<label class="chip-button file-button read-png" title="从 NovelAI 画的 PNG 读回提示词、角色和参数">${icon('import')}读图<input type="file" data-read-png accept="image/png,image/jpeg,image/webp" aria-label="从 NovelAI 的图读参数" hidden></label>` : ''}</div>
@@ -700,6 +702,7 @@ export function drawApp(ctx) {
     const index = Number(el.dataset.index);
     switch (el.dataset.action) {
       case 'tab': tab = el.dataset.tab; await render(); break;
+      case 'pg-edit': openPgEdit(ctx); break;
       case 'draw-engine': api.saveDraw({engine: el.dataset.pick}); render(); refreshSubscription(); break;
       case 'gpt-quality': api.saveDraw({gpt: {quality: el.dataset.value}}); render(); break;
       case 'gpt-orientation': api.saveDraw({gpt: {orientation: el.dataset.value}}); render(); break;

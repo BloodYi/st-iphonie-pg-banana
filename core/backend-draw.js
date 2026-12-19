@@ -14,6 +14,8 @@ import { normalizeGrid } from './nai-grid.js';
 import { arrangeRows } from './layers.js';
 import { makeThumb, gptReference } from './thumbnail.js';
 import { proxyAddress } from './proxy-url.js';
+import { isPG, modelId, pgRoot, pgGenerate } from './pg-banana.js';
+import { pgEditInput } from './pg-edit.js';
 
 const clone = value => structuredClone(value);
 // 效果图: a small picture for the list and a bigger one to look at, by their shorter sides; files of their own in the tavern.
@@ -225,6 +227,41 @@ class DrawSettings {
         c.workflows = c.workflows.filter(p => p.id !== id);
         if (c.activeWorkflow === id) applyComfyWorkflow(c, 'default');
         this.save(next);
+    }
+    /** Explicit PG targets for the dedicated editor. No secret or other drawing engine is exposed. */
+    pgEditConnections() {
+        this.assertOpen();
+        const group = this.settings.draw.connections.gpt;
+        return group.presets.flatMap(p => {
+            if (!isPG(p.model) || !this.imageKeys.gpt.get(p.id)) return [];
+            try { return [{id: p.id, name: p.name, address: pgRoot(p.url), model: modelId(p.model), current: p.id === group.active}]; }
+            catch { return []; } // Incomplete or invalid saved connection: configure it before this editor can use it.
+        }).sort((a, b) => Number(b.current) - Number(a.current));
+    }
+    /** Explicit paid action only: one POST, no generic queue/retries, no chat, ambient headers or prompt/image logs. */
+    async pgEditImage({connectionId, address, model, prompt, image, aspect, allowPaid, signal} = {}) {
+        this.assertOpen();
+        if (allowPaid !== true) throw Object.assign(Error('图生图可能计费，需要确认后才发送'), {code: 'PAID'});
+        if (this.pgEditController) throw Error('已有一张 PG 图生图正在生成，请稍候');
+        const target = this.pgEditConnections().find(p => p.id === connectionId);
+        if (!target || target.address !== address || target.model !== model) throw Error('PG 连接已变化，请关闭后重新打开图生图');
+        const input = pgEditInput({prompt, image, aspect});
+        const key = this.imageKeys.gpt.get(target.id);
+        const ctl = new AbortController();
+        signal?.throwIfAborted();
+        const cancel = () => ctl.abort();
+        signal?.addEventListener('abort', cancel, {once: true});
+        this.pgEditController = ctl;
+        try {
+            const blob = await pgGenerate({settings: {url: target.address, model: target.model}, key, ...input, signal: ctl.signal,
+                fetch: this.assetFetch});
+            this.assertOpen();
+            this.ledger.image('gpt');
+            return blob;
+        } finally {
+            signal?.removeEventListener('abort', cancel);
+            this.pgEditController = null;
+        }
     }
     saveDraw(patch) {
         if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw Error('绘图设置格式无效');
